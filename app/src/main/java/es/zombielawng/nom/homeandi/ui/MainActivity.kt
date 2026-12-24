@@ -1,6 +1,7 @@
 package es.zombielawng.nom.homeandi.ui
 
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -10,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import es.zombielawng.nom.homeandi.BuildConfig
 import es.zombielawng.nom.homeandi.HomeAndIApplication
 import es.zombielawng.nom.homeandi.ui.chat.ChatScreen
 import es.zombielawng.nom.homeandi.ui.chat.ChatViewModel
@@ -31,6 +33,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Phase 1.5: privacy shield — blocks screenshots, screen recording
+        // and the app-switcher preview of chat content. Debug builds skip
+        // this so screenshots stay possible during development.
+        if (!BuildConfig.DEBUG) {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        }
         enableEdgeToEdge()
         val preferencesManager = (application as HomeAndIApplication).preferencesManager
 
