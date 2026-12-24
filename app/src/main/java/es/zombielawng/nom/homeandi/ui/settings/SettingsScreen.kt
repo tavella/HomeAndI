@@ -17,6 +17,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import es.zombielawng.nom.homeandi.ui.components.ConnectionState
 import es.zombielawng.nom.homeandi.ui.components.ConnectionStatusBadge
+import es.zombielawng.nom.homeandi.util.PrivateAddressDetector
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -238,6 +239,28 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
+
+            // Phase 1.4: over cleartext HTTP the Bearer token is suppressed
+            // for non-private hosts — warn the user instead of failing silently.
+            if (state.apiKey.isNotBlank() &&
+                !PrivateAddressDetector.isPrivateOrLocalAddress(state.host)
+            ) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Cleartext HTTP to a non-private host: the API key will not be sent with requests.",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
+            }
 
 
 

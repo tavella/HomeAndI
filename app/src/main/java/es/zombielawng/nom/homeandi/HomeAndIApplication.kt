@@ -11,6 +11,7 @@ import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 class HomeAndIApplication : Application() {
@@ -58,6 +59,9 @@ class HomeAndIApplication : Application() {
         val okHttpClient = OkHttpClient.Builder()
             .addInterceptor(dynamicUrlInterceptor)
             .addInterceptor(loggingInterceptor)
+            // Phase 1.4: never route through system/user proxies (mirrors iOS
+            // connectionProxyDictionary = [:]); local servers are reached directly.
+            .proxy(Proxy.NO_PROXY)
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.MINUTES) // Increased for slow LLM generation
             .writeTimeout(60, TimeUnit.SECONDS)
