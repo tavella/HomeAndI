@@ -1,6 +1,8 @@
 package es.zombielawng.nom.homeandi.data.repository
 
 import android.content.Context
+import es.zombielawng.nom.homeandi.data.ContextBudgeter
+import es.zombielawng.nom.homeandi.data.GenerationEvent
 import es.zombielawng.nom.homeandi.data.local.ChatMessageDao
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
 import es.zombielawng.nom.homeandi.data.local.ChatSessionDao
@@ -11,10 +13,18 @@ import es.zombielawng.nom.homeandi.util.ImageUtils
 import es.zombielawng.nom.homeandi.util.NetworkResult
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import android.util.Base64
+import java.io.IOException
 import java.util.UUID
 
 open class ChatRepository(
@@ -22,10 +32,15 @@ open class ChatRepository(
     private val chatMessageDao: ChatMessageDao,
     private val apiService: HomeAndIApiService,
     private val preferencesManager: ServerPreferencesManager,
+    private val sseChatService: SseChatService,
     private val context: Context? = null
 ) {
     private val gson = Gson()
     private var isOmlxBackend: Boolean = false
+
+    /** Last model list seen from the server; used to resolve real max context lengths. */
+    @Volatile
+    private var lastKnownModels: List<ModelData> = emptyList()
 
     fun getAllSessions(): Flow<List<ChatSessionEntity>> = chatSessionDao.getAllSessions()
 
@@ -59,19 +74,27 @@ open class ChatRepository(
     }
 
     /**
-     * Core Conversation Continuity logic:
+     * Streaming conversation turn (Phase 2.3, replaces the old non-streaming
+     * `sendMessage`):
      * 1. Persists user prompt message into Room.
-     * 2. Fetches entire ordered message history for the session from Room.
-     * 3. Constructs the contiguous ApiMessage array (including multimodal payload formatting).
-     * 4. Sends request to HomeAndI server (/v1/chat/completions).
-     * 5. Persists assistant reply in Room.
+     * 2. Streams the assistant reply over SSE, emitting incremental
+     *    [GenerationEvent.Delta]s (content and reasoning) as tokens arrive.
+     * 3. Keeps the 5-iteration tool loop: streamed tool-call deltas are
+     *    accumulated, executed, persisted as `role=tool` messages, and the
+     *    turn is re-streamed with the tool results in history.
+     * 4. Persists partial output continuously (~500 ms) and on
+     *    cancel/error, so a stopped generation survives in the transcript.
+     *
+     * Terminal [GenerationEvent.Done]/[GenerationEvent.Error]/
+     * [GenerationEvent.Cancelled] events are emitted by the collector
+     * (ChatWorker), not here; this flow either completes normally or throws.
      */
-    suspend fun sendMessage(
+    fun streamSendMessage(
         sessionId: String,
         userPrompt: String,
         attachmentPaths: List<String> = emptyList(),
         isWebSearchActive: Boolean = false
-    ): NetworkResult<ChatMessageEntity> = withContext(Dispatchers.IO) {
+    ): Flow<GenerationEvent> = channelFlow {
         val userMsgId = UUID.randomUUID().toString()
         val attachmentJson = gson.toJson(attachmentPaths)
         val userMessage = ChatMessageEntity(
@@ -109,13 +132,12 @@ open class ChatRepository(
 
         var loopCount = 0
         val maxLoops = 5
-        var finalMsg: ChatMessageEntity? = null
 
         try {
             while (loopCount < maxLoops) {
                 loopCount++
                 val historyEntities = chatMessageDao.getMessagesForSessionSync(sessionId)
-                val apiMessages = buildApiMessages(historyEntities, model, isSearchAllowed)
+                val apiMessages = buildBudgetedApiMessages(historyEntities, model, isSearchAllowed)
 
                 val request = ChatCompletionRequest(
                     model = model,
@@ -124,43 +146,38 @@ open class ChatRepository(
                     tools = if (isSearchAllowed) listOf(fetchWebDataTool) else null
                 )
 
-                val response = apiService.createChatCompletion(request)
-                if (response.isSuccessful && response.body() != null) {
-                    val body = response.body()!!
-                    val choice = body.choices?.firstOrNull()
-                    val responseMsg = choice?.message
-                    val assistantContent = responseMsg?.content ?: ""
-                    val toolCalls = responseMsg?.toolCalls
+                val outcome = collectStreamedTurn(sessionId, request) { send(it) }
 
-                    if (!toolCalls.isNullOrEmpty()) {
-                        // Insert the assistant message with tool calls
-                        val assistantMsgId = UUID.randomUUID().toString()
-                        val assistantMsg = ChatMessageEntity(
-                            id = assistantMsgId,
+                if (outcome.toolCalls.isNotEmpty()) {
+                    // Intermediate turn: persist the assistant message carrying the
+                    // tool calls (REPLACE overwrites the ~500 ms partial row, same id).
+                    chatMessageDao.insertMessage(
+                        ChatMessageEntity(
+                            id = outcome.messageId,
                             sessionId = sessionId,
                             role = "assistant",
-                            content = assistantContent,
+                            content = outcome.content,
                             timestamp = System.currentTimeMillis(),
                             status = "SENT",
-                            toolCallsJson = gson.toJson(toolCalls)
+                            toolCallsJson = gson.toJson(outcome.toolCalls)
                         )
-                        chatMessageDao.insertMessage(assistantMsg)
+                    )
 
-                        // Process each tool call
-                        for (toolCall in toolCalls) {
-                            if (toolCall.function.name == "fetch_web_data") {
-                                val argsStr = toolCall.function.arguments
-                                val url = parseUrlFromArgs(argsStr)
-                                val toolResultText = if (!url.isNullOrBlank()) {
-                                    executeFetchWebData(url)
-                                } else {
-                                    "Error: URL not found or invalid format in tool arguments."
-                                }
+                    // Process each tool call
+                    for (toolCall in outcome.toolCalls) {
+                        if (toolCall.function.name == "fetch_web_data") {
+                            send(GenerationEvent.ToolCallStarted(sessionId, "fetch_web_data"))
+                            val url = parseUrlFromArgs(toolCall.function.arguments)
+                            val toolResultText = if (!url.isNullOrBlank()) {
+                                executeFetchWebData(url)
+                            } else {
+                                "Error: URL not found or invalid format in tool arguments."
+                            }
 
-                                // Insert the tool result message
-                                val toolMsgId = UUID.randomUUID().toString()
-                                val toolMsg = ChatMessageEntity(
-                                    id = toolMsgId,
+                            // Insert the tool result message
+                            chatMessageDao.insertMessage(
+                                ChatMessageEntity(
+                                    id = UUID.randomUUID().toString(),
                                     sessionId = sessionId,
                                     role = "tool",
                                     content = toolResultText,
@@ -169,44 +186,161 @@ open class ChatRepository(
                                     toolCallId = toolCall.id,
                                     name = "fetch_web_data"
                                 )
-                                chatMessageDao.insertMessage(toolMsg)
-                            }
+                            )
+                            send(
+                                GenerationEvent.ToolCallEnded(
+                                    sessionId,
+                                    "fetch_web_data",
+                                    success = !toolResultText.startsWith("Error")
+                                )
+                            )
                         }
-                    } else {
-                        // Final text response
-                        val assistantMsgId = UUID.randomUUID().toString()
-                        val assistantMsg = ChatMessageEntity(
-                            id = assistantMsgId,
+                    }
+                    // Loop: re-stream with tool results now in history.
+                } else {
+                    // Final text response
+                    chatMessageDao.insertMessage(
+                        ChatMessageEntity(
+                            id = outcome.messageId,
                             sessionId = sessionId,
                             role = "assistant",
-                            content = assistantContent,
+                            content = outcome.content,
                             timestamp = System.currentTimeMillis(),
                             status = "SENT"
                         )
-                        chatMessageDao.insertMessage(assistantMsg)
-                        finalMsg = assistantMsg
-                        break
-                    }
-                } else {
-                    val errorMsg = "HTTP ${response.code()}: ${response.errorBody()?.string() ?: response.message()}"
-                    chatMessageDao.updateMessageStatus(userMsgId, status = "ERROR")
-                    return@withContext NetworkResult.Error(errorMsg)
+                    )
+                    return@channelFlow
                 }
             }
 
-            if (finalMsg != null) {
-                NetworkResult.Success(finalMsg)
-            } else {
-                chatMessageDao.updateMessageStatus(userMsgId, status = "ERROR")
-                NetworkResult.Error("Local model tool call loop reached max iterations ($maxLoops) without final response.")
-            }
-        } catch (e: kotlinx.coroutines.CancellationException) {
             chatMessageDao.updateMessageStatus(userMsgId, status = "ERROR")
+            throw IllegalStateException(
+                "Local model tool call loop reached max iterations ($maxLoops) without final response."
+            )
+        } catch (e: CancellationException) {
+            // Partial output was already persisted inside collectStreamedTurn.
             throw e
         } catch (e: Exception) {
             chatMessageDao.updateMessageStatus(userMsgId, status = "ERROR")
-            NetworkResult.Error("Network error: ${e.localizedMessage ?: "Connection failed"}", e)
+            throw e
         }
+    }
+
+    /** Result of one streamed turn: accumulated text plus flushed tool calls. */
+    private data class StreamedTurn(
+        val messageId: String,
+        val content: String,
+        val reasoning: String,
+        val toolCalls: List<ChatToolCall>
+    )
+
+    /**
+     * Collects one SSE turn, forwarding incremental deltas through [send].
+     *
+     * Partial output is persisted to Room every [PARTIAL_PERSIST_INTERVAL_MS]
+     * (status STREAMING, invisible to the transcript) and finalized as SENT
+     * on completion, cancellation, or error — the same row id is reused so
+     * each write REPLACEs the previous one.
+     *
+     * Connection-level failures (no token emitted yet) are retried once;
+     * failures after tokens started are terminal to keep the live transcript
+     * consistent.
+     */
+    private suspend fun collectStreamedTurn(
+        sessionId: String,
+        request: ChatCompletionRequest,
+        send: suspend (GenerationEvent) -> Unit
+    ): StreamedTurn = coroutineScope {
+        val messageId = UUID.randomUUID().toString()
+        val content = StringBuilder()
+        val reasoning = StringBuilder()
+        val toolCalls = mutableListOf<SseEvent.ToolCallCompleted>()
+        var emittedAnything = false
+
+        suspend fun persistPartial(status: String) {
+            val text = content.toString()
+            if (text.isEmpty()) return
+            chatMessageDao.insertMessage(
+                ChatMessageEntity(
+                    id = messageId,
+                    sessionId = sessionId,
+                    role = "assistant",
+                    content = text,
+                    timestamp = System.currentTimeMillis(),
+                    status = status
+                )
+            )
+        }
+
+        var lastError: IOException? = null
+        for (attempt in 1..2) {
+            content.setLength(0)
+            reasoning.setLength(0)
+            toolCalls.clear()
+            emittedAnything = false
+
+            val partialJob = launch {
+                while (isActive) {
+                    delay(PARTIAL_PERSIST_INTERVAL_MS)
+                    persistPartial("STREAMING")
+                }
+            }
+
+            try {
+                sseChatService.streamChatCompletion(request).collect { event ->
+                    when (event) {
+                        is SseEvent.Content -> {
+                            content.append(event.text)
+                            emittedAnything = true
+                            send(GenerationEvent.Delta(sessionId, content = event.text))
+                        }
+                        is SseEvent.Reasoning -> {
+                            reasoning.append(event.text)
+                            emittedAnything = true
+                            send(GenerationEvent.Delta(sessionId, reasoning = event.text))
+                        }
+                        is SseEvent.ToolCallCompleted -> {
+                            toolCalls.add(event)
+                            emittedAnything = true
+                        }
+                        is SseEvent.UsageEvent, is SseEvent.Done -> Unit
+                    }
+                }
+                partialJob.cancel()
+                return@coroutineScope StreamedTurn(
+                    messageId = messageId,
+                    content = content.toString(),
+                    reasoning = reasoning.toString(),
+                    toolCalls = toolCalls.map {
+                        ChatToolCall(
+                            id = it.id,
+                            function = ChatToolCallFunction(name = it.name, arguments = it.arguments)
+                        )
+                    }
+                )
+            } catch (e: CancellationException) {
+                partialJob.cancel()
+                // Persist whatever streamed before the stop, then propagate.
+                withContext(NonCancellable) { persistPartial("SENT") }
+                throw e
+            } catch (e: IOException) {
+                partialJob.cancel()
+                if (e is SseStreamException) {
+                    // HTTP-level error responses are deterministic; retrying
+                    // would just hammer the server with the same request.
+                    throw e
+                }
+                lastError = e
+                if (emittedAnything) {
+                    // Mid-text failure: keep the partial visible instead of
+                    // restarting and duplicating tokens in the live bubble.
+                    withContext(NonCancellable) { persistPartial("SENT") }
+                    throw e
+                }
+                // attempt 1 with nothing emitted: retry the connection once.
+            }
+        }
+        throw lastError ?: IOException("SSE stream failed")
     }
 
     private val fetchWebDataTool = ChatToolDefinition(
@@ -291,14 +425,37 @@ open class ChatRepository(
         return null
     }
 
-    private fun buildApiMessages(
+    /**
+     * Builds the final API message list for one turn: system prompt +
+     * history pruned to the model's context budget (Phase 2.7) + tool-call
+     * group sanitization (orphan protection).
+     */
+    private fun buildBudgetedApiMessages(
         historyEntities: List<ChatMessageEntity>,
         model: String,
         isSearchAllowed: Boolean
     ): List<ApiMessage> {
-        val apiMessages = mutableListOf<ApiMessage>()
+        val systemPrompt = buildSystemPrompt(model, isSearchAllowed)
+        val historyMessages = buildHistoryMessages(historyEntities)
+        val maxContext = ContextBudgeter.resolveMaxContext(
+            lastKnownModels.find { it.id == model }?.maxContextLength
+        )
+        val toolsSchemaTokens = if (isSearchAllowed) toolsSchemaTokensEstimate else 0
+        return ContextBudgeter.buildBudgetedMessages(
+            systemPrompt = systemPrompt,
+            messages = historyMessages,
+            maxContextTokens = maxContext,
+            toolsSchemaTokens = toolsSchemaTokens
+        )
+    }
+
+    private val toolsSchemaTokensEstimate: Int by lazy {
+        ContextBudgeter.estimateTokenCount(gson.toJson(listOf(fetchWebDataTool)))
+    }
+
+    private fun buildSystemPrompt(model: String, isSearchAllowed: Boolean): String {
         val baseSystemPrompt = preferencesManager.getSystemPromptSync(model)
-        val systemPrompt = if (isSearchAllowed) {
+        return if (isSearchAllowed) {
             val toolInstruction = """
                 You have access to a tool named `fetch_web_data`.
                 You MUST use it when the user asks for up-to-date information, search queries, real-time facts, news, or the contents of a specific web URL.
@@ -313,10 +470,10 @@ open class ChatRepository(
         } else {
             baseSystemPrompt
         }
+    }
 
-        if (systemPrompt.isNotBlank()) {
-            apiMessages.add(ApiMessage(role = "system", content = systemPrompt))
-        }
+    private fun buildHistoryMessages(historyEntities: List<ChatMessageEntity>): List<ApiMessage> {
+        val apiMessages = mutableListOf<ApiMessage>()
 
         for (entity in historyEntities) {
             val contentToSend = entity.content
@@ -424,6 +581,7 @@ open class ChatRepository(
                 val body = response.body()
                 isOmlxBackend = body?.data != null && body.models == null
                 val rawModels = body?.models ?: body?.data ?: emptyList()
+                lastKnownModels = rawModels
 
                 val models = if (isOmlxBackend) {
                     val loadedIds = try {
@@ -569,6 +727,11 @@ open class ChatRepository(
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    companion object {
+        /** How often the in-flight partial assistant text is persisted to Room (Phase 2.2). */
+        const val PARTIAL_PERSIST_INTERVAL_MS = 500L
     }
 
 

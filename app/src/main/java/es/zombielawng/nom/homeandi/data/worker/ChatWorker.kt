@@ -9,7 +9,9 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.*
 import es.zombielawng.nom.homeandi.HomeAndIApplication
-import es.zombielawng.nom.homeandi.util.NetworkResult
+import es.zombielawng.nom.homeandi.data.GenerationBus
+import es.zombielawng.nom.homeandi.data.GenerationEvent
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -30,20 +32,30 @@ class ChatWorker(
 
         val isWebSearchActive = inputData.getBoolean(KEY_WEB_SEARCH_ACTIVE, false)
 
-        val result = repository.sendMessage(
-            sessionId = sessionId,
-            userPrompt = userPrompt,
-            attachmentPaths = attachmentPaths,
-            isWebSearchActive = isWebSearchActive
-        )
-
-        when (result) {
-            is NetworkResult.Success -> Result.success()
-            is NetworkResult.Error -> {
-                val outputData = workDataOf(KEY_ERROR_MESSAGE to result.message)
-                Result.failure(outputData)
+        // Phase 2.4: collect the SSE stream and relay every event to the
+        // GenerationBus so the UI can render tokens live. The repository
+        // persists partial output on cancel/error; terminal events are
+        // emitted here because only the worker knows the work lifecycle.
+        try {
+            repository.streamSendMessage(
+                sessionId = sessionId,
+                userPrompt = userPrompt,
+                attachmentPaths = attachmentPaths,
+                isWebSearchActive = isWebSearchActive
+            ).collect { event ->
+                GenerationBus.emit(event)
             }
-            else -> Result.failure()
+            GenerationBus.emit(GenerationEvent.Done(sessionId))
+            Result.success()
+        } catch (e: CancellationException) {
+            // User pressed Stop (workManager.cancelUniqueWork) or the work was
+            // replaced; the repository already persisted the partial text.
+            GenerationBus.emit(GenerationEvent.Cancelled(sessionId))
+            Result.success()
+        } catch (e: Exception) {
+            val message = e.localizedMessage ?: "Generation failed"
+            GenerationBus.emit(GenerationEvent.Error(sessionId, message))
+            Result.failure(workDataOf(KEY_ERROR_MESSAGE to message))
         }
     }
 

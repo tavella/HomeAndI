@@ -6,6 +6,7 @@ import es.zombielawng.nom.homeandi.data.local.AppDatabase
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.DynamicUrlInterceptor
 import es.zombielawng.nom.homeandi.data.remote.HomeAndIApiService
+import es.zombielawng.nom.homeandi.data.remote.SseChatService
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -26,6 +27,9 @@ class HomeAndIApplication : Application() {
         private set
 
     lateinit var apiService: HomeAndIApiService
+        private set
+
+    lateinit var sseChatService: SseChatService
         private set
 
     lateinit var repository: ChatRepository
@@ -76,12 +80,17 @@ class HomeAndIApplication : Application() {
 
         apiService = retrofit.create(HomeAndIApiService::class.java)
 
-        // 5. Initialize Repository
+        // 5. Initialize SSE streaming service (shares the authenticated,
+        // URL-rewriting OkHttp client; dynamic base URL like Retrofit's)
+        sseChatService = SseChatService(okHttpClient)
+
+        // 6. Initialize Repository
         repository = ChatRepository(
             chatSessionDao = database.chatSessionDao(),
             chatMessageDao = database.chatMessageDao(),
             apiService = apiService,
             preferencesManager = preferencesManager,
+            sseChatService = sseChatService,
             context = this
         )
     }

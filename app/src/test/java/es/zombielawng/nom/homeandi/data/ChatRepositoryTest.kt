@@ -1,5 +1,6 @@
 package es.zombielawng.nom.homeandi.data
 
+import com.google.gson.Gson
 import com.google.gson.JsonParser
 import es.zombielawng.nom.homeandi.data.local.ChatMessageDao
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
@@ -10,16 +11,25 @@ import es.zombielawng.nom.homeandi.data.remote.*
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
 import es.zombielawng.nom.homeandi.util.NetworkResult
 import io.mockk.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
+import okhttp3.OkHttpClient
 import okhttp3.ResponseBody
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import retrofit2.Response
 
+/**
+ * Streaming chat pipeline tests (Phase 2.3/2.4): the repository now drives
+ * responses through [SseChatService] against a MockWebServer serving SSE
+ * fixtures, mirroring the old non-streaming assertions.
+ */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatRepositoryTest {
 
@@ -29,10 +39,16 @@ class ChatRepositoryTest {
     private val preferencesManager: ServerPreferencesManager = mockk(relaxed = true)
     private val context: android.content.Context = mockk(relaxed = true)
 
+    private lateinit var server: MockWebServer
     private lateinit var repository: ChatRepository
+
+    private val gson = Gson()
 
     @Before
     fun setUp() {
+        server = MockWebServer()
+        server.start()
+
         every { preferencesManager.getModelSync() } returns "meta-llama-3-8b"
         every { preferencesManager.getSystemPromptSync(any()) } returns "You are a helpful assistant."
 
@@ -41,8 +57,14 @@ class ChatRepositoryTest {
             chatMessageDao = chatMessageDao,
             apiService = apiService,
             preferencesManager = preferencesManager,
+            sseChatService = SseChatService(OkHttpClient(), baseUrl = server.url("/").toString()),
             context = context
         ))
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
     }
 
     // ---------- Helpers ----------
@@ -52,28 +74,36 @@ class ChatRepositoryTest {
         coEvery { chatSessionDao.getSessionById(sessionId) } returns existingSession
     }
 
-    private fun openAiResponse(
-        content: String?,
-        toolCalls: List<ChatToolCall>? = null,
-        model: String = "meta-llama-3-8b"
-    ) = ChatCompletionResponse(
-        id = "resp-1",
-        created = 1000L,
-        model = model,
-        choices = listOf(
-            Choice(
-                index = 0,
-                message = ResponseMessage(role = "assistant", content = content, toolCalls = toolCalls),
-                finishReason = if (toolCalls != null) "tool_calls" else "stop"
-            )
-        ),
-        usage = Usage(10, 15, 25)
-    )
+    private fun sseResponse(body: String) = MockResponse()
+        .setHeader("Content-Type", "text/event-stream")
+        .setBody(body)
 
-    // ---------- sendMessage: happy path ----------
+    private fun sseBody(vararg chunks: String): String =
+        chunks.joinToString("\n\n") { "data: $it" } + "\n\ndata: [DONE]\n\n"
+
+    private fun contentChunk(text: String) =
+        """{"choices": [{"delta": {"content": ${gson.toJson(text)}}}]}"""
+
+    private fun reasoningChunk(text: String) =
+        """{"choices": [{"delta": {"reasoning_content": ${gson.toJson(text)}}}]}"""
+
+    private fun toolCallChunk(id: String, name: String, arguments: String, index: Int = 0) =
+        """{"choices": [{"delta": {"tool_calls": [{"index": $index, "id": ${gson.toJson(id)}, """ +
+            """"function": {"name": ${gson.toJson(name)}, "arguments": ${gson.toJson(arguments)}}}]}}]}"""
+
+    private fun requestBodyOf(recorded: okhttp3.mockwebserver.RecordedRequest) =
+        JsonParser.parseString(recorded.body.readUtf8()).asJsonObject
+
+    private suspend fun insertedMessages(): MutableList<ChatMessageEntity> {
+        val inserted = mutableListOf<ChatMessageEntity>()
+        coVerify(atLeast = 1) { chatMessageDao.insertMessage(capture(inserted)) }
+        return inserted
+    }
+
+    // ---------- streamSendMessage: happy path ----------
 
     @Test
-    fun `sendMessage persists user message and returns assistant reply from local completion endpoint`() = runTest {
+    fun `streamSendMessage persists user message and streams assistant reply`() = runTest {
         val sessionId = "session-123"
         stubSession(sessionId)
         val oldUserMsg = ChatMessageEntity(id = "msg-1", sessionId = sessionId, role = "user", content = "Hello")
@@ -82,35 +112,41 @@ class ChatRepositoryTest {
         val newUserMsg = ChatMessageEntity(id = "msg-3", sessionId = sessionId, role = "user", content = "How are you?")
         coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(oldUserMsg, oldAssistantMsg, newUserMsg)
 
-        val requestSlot = slot<ChatCompletionRequest>()
-        coEvery { apiService.createChatCompletion(capture(requestSlot)) } returns
-            Response.success(openAiResponse("I am doing great, how can I help?"))
+        server.enqueue(sseResponse(
+            sseBody(contentChunk("I am doing great,"), contentChunk(" how can I help?"))
+        ))
 
-        val result = repository.sendMessage(sessionId = sessionId, userPrompt = "How are you?", isWebSearchActive = false)
+        val events = mutableListOf<GenerationEvent>()
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "How are you?", isWebSearchActive = false)
+            .collect { events.add(it) }
 
-        assertTrue(result is NetworkResult.Success)
-        val assistantMsg = (result as NetworkResult.Success<ChatMessageEntity>).data
+        // Tokens streamed live as incremental deltas
+        val deltas = events.filterIsInstance<GenerationEvent.Delta>()
+        assertEquals(listOf("I am doing great,", " how can I help?"), deltas.map { it.content })
+
+        // Full reply persisted with SENT status
+        val assistantMsg = insertedMessages().first { it.role == "assistant" && it.status == "SENT" && it.toolCallsJson == null }
         assertEquals("I am doing great, how can I help?", assistantMsg.content)
-        assertEquals("assistant", assistantMsg.role)
-        assertNull(assistantMsg.groundingMetadataJson)
 
-        val capturedRequest = requestSlot.captured
-        assertEquals("meta-llama-3-8b", capturedRequest.model)
-        assertNull(capturedRequest.tools)
-        assertFalse(capturedRequest.stream) // Streaming lands in Phase 2
+        val recorded = server.takeRequest()
+        val body = requestBodyOf(recorded)
+        assertEquals("meta-llama-3-8b", body.get("model").asString)
+        assertTrue(body.get("stream").asBoolean) // streaming request
+        assertTrue(body.getAsJsonObject("stream_options").get("include_usage").asBoolean)
+        assertFalse(body.has("tools"))
 
         // History included system prompt + prior turns + the new user message
-        val messages = capturedRequest.messages
-        assertEquals(4, messages.size)
-        assertEquals("system", messages[0].role)
-        assertEquals("user", messages.last().role)
+        val messages = body.getAsJsonArray("messages")
+        assertEquals(4, messages.size())
+        assertEquals("system", messages[0].asJsonObject.get("role").asString)
+        assertEquals("user", messages.last().asJsonObject.get("role").asString)
 
         // User message was persisted before the request was sent
         coVerify { chatMessageDao.insertMessage(match { it.role == "user" && it.content == "How are you?" }) }
     }
 
     @Test
-    fun `sendMessage uses session-specific model to retrieve system prompt and model name`() = runTest {
+    fun `streamSendMessage uses session-specific model and system prompt`() = runTest {
         val sessionId = "session-456"
         val sessionModel = "custom-llm-model"
         val sessionPrompt = "You are a specialized math helper agent."
@@ -120,160 +156,213 @@ class ChatRepositoryTest {
         coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(userMsg)
         every { preferencesManager.getSystemPromptSync(sessionModel) } returns sessionPrompt
 
-        val requestSlot = slot<ChatCompletionRequest>()
-        coEvery { apiService.createChatCompletion(capture(requestSlot)) } returns
-            Response.success(openAiResponse("4", model = sessionModel))
+        server.enqueue(sseResponse(sseBody(contentChunk("4"))))
 
-        repository.sendMessage(sessionId = sessionId, userPrompt = "2+2", isWebSearchActive = false)
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "2+2", isWebSearchActive = false).collect { }
 
-        val capturedRequest = requestSlot.captured
-        assertEquals(sessionModel, capturedRequest.model)
+        val body = requestBodyOf(server.takeRequest())
+        assertEquals(sessionModel, body.get("model").asString)
 
-        val messages = capturedRequest.messages
-        assertEquals(2, messages.size) // system prompt + user prompt
-        assertEquals("system", messages[0].role)
-        assertEquals(sessionPrompt, messages[0].content)
+        val messages = body.getAsJsonArray("messages")
+        assertEquals(2, messages.size()) // system prompt + user prompt
+        assertEquals("system", messages[0].asJsonObject.get("role").asString)
+        assertEquals(sessionPrompt, messages[0].asJsonObject.get("content").asString)
 
         verify { preferencesManager.getSystemPromptSync(sessionModel) }
     }
 
-    // ---------- sendMessage: fetch_web_data tool loop ----------
+    @Test
+    fun `streamSendMessage streams reasoning deltas for thinking models`() = runTest {
+        val sessionId = "session-reasoning"
+        stubSession(sessionId)
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
+
+        server.enqueue(sseResponse(
+            sseBody(reasoningChunk("Let me think..."), contentChunk("42"))
+        ))
+
+        val events = mutableListOf<GenerationEvent>()
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "answer?", isWebSearchActive = false)
+            .collect { events.add(it) }
+
+        val deltas = events.filterIsInstance<GenerationEvent.Delta>()
+        assertEquals("Let me think...", deltas[0].reasoning)
+        assertEquals("42", deltas[1].content)
+
+        // Reasoning is not persisted into the transcript content
+        val assistantMsg = insertedMessages().first { it.role == "assistant" && it.status == "SENT" }
+        assertEquals("42", assistantMsg.content)
+    }
+
+    // ---------- streamSendMessage: fetch_web_data tool loop ----------
 
     @Test
-    fun `sendMessage executes fetch_web_data tool loop and persists cleaned tool result before final answer`() = runTest {
-        val mockWebServer = MockWebServer()
-        mockWebServer.start()
-        try {
-            mockWebServer.enqueue(MockResponse().setBody(
-                "<html><head><style>body{color:red}</style></head>" +
-                    "<body><p>Hello from the web</p><script>var x = 1;</script></body></html>"
-            ))
-            val toolUrl = mockWebServer.url("/page").toString()
+    fun `streamSendMessage executes fetch_web_data tool loop and persists cleaned tool result before final answer`() = runTest {
+        val toolUrl = server.url("/page").toString()
 
-            val sessionId = "session-tool"
-            stubSession(sessionId, modelName = "tool-model", title = "Tool Chat")
-            every { preferencesManager.getWebSearchEnabledSync() } returns true
-            coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(
-                ChatMessageEntity(id = "msg-1", sessionId = sessionId, role = "user", content = "What does the page say?")
-            )
+        val sessionId = "session-tool"
+        stubSession(sessionId, modelName = "tool-model", title = "Tool Chat")
+        every { preferencesManager.getWebSearchEnabledSync() } returns true
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(
+            ChatMessageEntity(id = "msg-1", sessionId = sessionId, role = "user", content = "What does the page say?")
+        )
 
-            val toolCall = ChatToolCall(
-                id = "call-1",
-                function = ChatToolCallFunction(name = "fetch_web_data", arguments = """{"url": "$toolUrl"}""")
-            )
-            coEvery { apiService.createChatCompletion(any()) } returnsMany listOf(
-                Response.success(openAiResponse(null, toolCalls = listOf(toolCall), model = "tool-model")),
-                Response.success(openAiResponse("The page says hello", model = "tool-model"))
-            )
+        // Request order: SSE turn 1 (tool call) → tool fetch → SSE turn 2 (final answer)
+        server.enqueue(sseResponse(
+            sseBody(toolCallChunk("call-1", "fetch_web_data", """{"url": "$toolUrl"}"""))
+        ))
+        server.enqueue(MockResponse().setBody(
+            "<html><head><style>body{color:red}</style></head>" +
+                "<body><p>Hello from the web</p><script>var x = 1;</script></body></html>"
+        ))
+        server.enqueue(sseResponse(sseBody(contentChunk("The page says hello"))))
 
-            val result = repository.sendMessage(sessionId = sessionId, userPrompt = "What does the page say?", isWebSearchActive = true)
+        val events = mutableListOf<GenerationEvent>()
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "What does the page say?", isWebSearchActive = true)
+            .collect { events.add(it) }
 
-            assertTrue(result is NetworkResult.Success)
-            assertEquals("The page says hello", (result as NetworkResult.Success<ChatMessageEntity>).data.content)
+        // Tool lifecycle events surfaced for the UI
+        assertTrue(events.any { it is GenerationEvent.ToolCallStarted && it.toolName == "fetch_web_data" })
+        assertTrue(events.any { it is GenerationEvent.ToolCallEnded && it.toolName == "fetch_web_data" && it.success })
 
-            val inserted = mutableListOf<ChatMessageEntity>()
-            coVerify(atLeast = 1) { chatMessageDao.insertMessage(capture(inserted)) }
+        val inserted = insertedMessages()
 
-            val toolMsg = inserted.first { it.role == "tool" }
-            assertEquals("fetch_web_data", toolMsg.name)
-            assertEquals("call-1", toolMsg.toolCallId)
-            assertTrue(toolMsg.content.contains("Hello from the web"))
-            assertFalse(toolMsg.content.contains("<p>")) // HTML stripped
-            assertFalse(toolMsg.content.contains("color:red")) // <style> content stripped
-            assertFalse(toolMsg.content.contains("var x")) // <script> content stripped
+        val toolMsg = inserted.first { it.role == "tool" }
+        assertEquals("fetch_web_data", toolMsg.name)
+        assertEquals("call-1", toolMsg.toolCallId)
+        assertTrue(toolMsg.content.contains("Hello from the web"))
+        assertFalse(toolMsg.content.contains("<p>")) // HTML stripped
+        assertFalse(toolMsg.content.contains("color:red")) // <style> content stripped
+        assertFalse(toolMsg.content.contains("var x")) // <script> content stripped
 
-            val assistantToolMsg = inserted.first { it.role == "assistant" && it.toolCallsJson != null }
-            assertNotNull(assistantToolMsg.toolCallsJson)
+        val assistantToolMsg = inserted.first { it.role == "assistant" && it.toolCallsJson != null }
+        assertNotNull(assistantToolMsg.toolCallsJson)
 
-            // Tool definition advertised on both turns
-            coVerify(exactly = 2) {
-                apiService.createChatCompletion(match { req -> req.tools?.any { it.function.name == "fetch_web_data" } == true })
-            }
-        } finally {
-            mockWebServer.shutdown()
-        }
+        val finalMsg = inserted.first { it.role == "assistant" && it.status == "SENT" && it.toolCallsJson == null }
+        assertEquals("The page says hello", finalMsg.content)
+
+        // Tool definition advertised on both streamed turns (request 0 and 2; request 1 is the tool fetch)
+        val turn1 = requestBodyOf(server.takeRequest())
+        val toolFetch = server.takeRequest()
+        val turn2 = requestBodyOf(server.takeRequest())
+        assertEquals("GET", toolFetch.method)
+        assertTrue(turn1.getAsJsonArray("tools")[0].asJsonObject
+            .getAsJsonObject("function").get("name").asString == "fetch_web_data")
+        assertTrue(turn2.getAsJsonArray("tools")[0].asJsonObject
+            .getAsJsonObject("function").get("name").asString == "fetch_web_data")
     }
 
     @Test
-    fun `sendMessage errors when tool loop reaches max iterations without final response`() = runTest {
+    fun `streamSendMessage errors when tool loop reaches max iterations without final response`() = runTest {
         val sessionId = "session-loop"
         stubSession(sessionId)
         every { preferencesManager.getWebSearchEnabledSync() } returns true
         coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
 
         // Tool call WITHOUT a url argument → tool result is an error string, no network needed
-        val toolCall = ChatToolCall(
-            id = "call-x",
-            function = ChatToolCallFunction(name = "fetch_web_data", arguments = "{}")
-        )
-        coEvery { apiService.createChatCompletion(any()) } returns
-            Response.success(openAiResponse(null, toolCalls = listOf(toolCall)))
+        repeat(5) {
+            server.enqueue(sseResponse(sseBody(toolCallChunk("call-x", "fetch_web_data", "{}"))))
+        }
 
-        val result = repository.sendMessage(sessionId = sessionId, userPrompt = "loop forever", isWebSearchActive = true)
-
-        assertTrue(result is NetworkResult.Error)
-        assertTrue((result as NetworkResult.Error).message.contains("max iterations"))
+        try {
+            repository.streamSendMessage(sessionId = sessionId, userPrompt = "loop forever", isWebSearchActive = true).collect { }
+            throw AssertionError("Expected max-iterations failure")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message!!.contains("max iterations"))
+        }
         coVerify { chatMessageDao.updateMessageStatus(any(), eq("ERROR")) }
     }
 
     @Test
-    fun `sendMessage ignores tool calls for unknown tool names without executing anything`() = runTest {
+    fun `streamSendMessage ignores tool calls for unknown tool names without executing anything`() = runTest {
         val sessionId = "session-unknown-tool"
         stubSession(sessionId)
         every { preferencesManager.getWebSearchEnabledSync() } returns true
         coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
 
-        val toolCall = ChatToolCall(
-            id = "call-unknown",
-            function = ChatToolCallFunction(name = "some_other_tool", arguments = "{}")
-        )
         // First turn: unknown tool call. Second turn: final answer.
-        coEvery { apiService.createChatCompletion(any()) } returnsMany listOf(
-            Response.success(openAiResponse(null, toolCalls = listOf(toolCall))),
-            Response.success(openAiResponse("Done"))
-        )
+        server.enqueue(sseResponse(sseBody(toolCallChunk("call-unknown", "some_other_tool", "{}"))))
+        server.enqueue(sseResponse(sseBody(contentChunk("Done"))))
 
-        val result = repository.sendMessage(sessionId = sessionId, userPrompt = "test", isWebSearchActive = true)
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "test", isWebSearchActive = true).collect { }
 
-        assertTrue(result is NetworkResult.Success)
-        val inserted = mutableListOf<ChatMessageEntity>()
-        coVerify(atLeast = 1) { chatMessageDao.insertMessage(capture(inserted)) }
+        val inserted = insertedMessages()
         assertTrue(inserted.none { it.role == "tool" }) // Unknown tool must not produce a tool result
+        assertTrue(inserted.any { it.role == "assistant" && it.content == "Done" })
     }
 
-    // ---------- sendMessage: error paths ----------
+    // ---------- streamSendMessage: error paths ----------
 
     @Test
-    fun `sendMessage updates message status to ERROR on API exception`() = runTest {
-        val sessionId = "session-err"
-        stubSession(sessionId)
-        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
-
-        coEvery { apiService.createChatCompletion(any()) } throws RuntimeException("API Error")
-
-        val result = repository.sendMessage(sessionId = sessionId, userPrompt = "Test error", isWebSearchActive = false)
-
-        assertTrue(result is NetworkResult.Error)
-        assertTrue((result as NetworkResult.Error).message.contains("Network error"))
-        coVerify { chatMessageDao.updateMessageStatus(any(), eq("ERROR")) }
-    }
-
-    @Test
-    fun `sendMessage updates message status to ERROR on non-success HTTP response`() = runTest {
+    fun `streamSendMessage surfaces HTTP errors and marks user message ERROR`() = runTest {
         val sessionId = "session-http"
         stubSession(sessionId)
         coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
 
-        coEvery { apiService.createChatCompletion(any()) } returns Response.error(
-            500,
-            ResponseBody.create(null, "boom")
-        )
+        server.enqueue(MockResponse()
+            .setResponseCode(500)
+            .setHeader("Content-Type", "application/json")
+            .setBody("""{"error": {"message": "context length exceeded"}}"""))
 
-        val result = repository.sendMessage(sessionId = sessionId, userPrompt = "fail", isWebSearchActive = false)
-
-        assertTrue(result is NetworkResult.Error)
-        assertTrue((result as NetworkResult.Error).message.contains("HTTP 500"))
+        try {
+            repository.streamSendMessage(sessionId = sessionId, userPrompt = "fail", isWebSearchActive = false).collect { }
+            throw AssertionError("Expected SseStreamException")
+        } catch (e: SseStreamException) {
+            assertEquals(500, e.statusCode)
+            assertTrue(e.message!!.contains("HTTP 500"))
+            assertTrue(e.message!!.contains("context length exceeded"))
+        }
         coVerify { chatMessageDao.updateMessageStatus(any(), eq("ERROR")) }
+    }
+
+    @Test
+    fun `streamSendMessage retries a failed connection once when nothing was streamed`() = runTest {
+        val sessionId = "session-retry"
+        stubSession(sessionId)
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
+
+        // First connection drops after the request was sent (OkHttp won't retry a
+        // sent request internally); the repository must reconnect once.
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))
+        server.enqueue(sseResponse(sseBody(contentChunk("recovered"))))
+
+        val events = mutableListOf<GenerationEvent>()
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "retry me", isWebSearchActive = false)
+            .collect { events.add(it) }
+
+        val deltas = events.filterIsInstance<GenerationEvent.Delta>()
+        assertEquals(listOf("recovered"), deltas.map { it.content })
+        assertEquals(2, server.requestCount) // failed attempt + one reconnect
+    }
+
+    @Test
+    fun `streamSendMessage persists partial assistant text when cancelled mid-stream`() = runTest {
+        val sessionId = "session-cancel"
+        stubSession(sessionId)
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
+
+        server.enqueue(sseResponse(
+            sseBody(contentChunk("First chunk "), contentChunk("second chunk "), contentChunk("third chunk"))
+        ))
+
+        // Simulates pressing Stop: the collector aborts after the first delta.
+        val collected = mutableListOf<GenerationEvent>()
+        try {
+            repository.streamSendMessage(sessionId = sessionId, userPrompt = "stop me", isWebSearchActive = false)
+                .collect { event ->
+                    collected.add(event)
+                    if (collected.size == 1) throw CancellationException("stop requested")
+                }
+        } catch (e: CancellationException) {
+            // expected
+        }
+
+        val assistant = insertedMessages().first { it.role == "assistant" && it.status == "SENT" }
+        assertTrue(assistant.content.isNotEmpty())
+        assertTrue(
+            "partial '${assistant.content}' must be a prefix of the streamed text",
+            "First chunk second chunk third chunk".startsWith(assistant.content)
+        )
     }
 
     // ---------- Model management ----------
