@@ -418,7 +418,8 @@ fun ChatScreen(
                         items(state.messages, key = { it.id }) { message ->
                             ChatBubble(
                                 message = message,
-                                onAttachmentClick = { viewModel.openAttachment(it) }
+                                onAttachmentClick = { viewModel.openAttachment(it) },
+                                onRegenerate = { viewModel.regenerate(message.id) }
                             )
                         }
 

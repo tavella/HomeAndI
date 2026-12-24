@@ -123,7 +123,53 @@ open class ChatRepository(
             )
         }
 
-        // 2. Fetch full contiguous history from Room DB and resolve configuration
+        try {
+            runGenerationLoop(sessionId, isWebSearchActive) { send(it) }
+        } catch (e: CancellationException) {
+            // Partial output was already persisted inside collectStreamedTurn.
+            throw e
+        } catch (e: Exception) {
+            chatMessageDao.updateMessageStatus(userMsgId, status = "ERROR")
+            throw e
+        }
+    }
+
+    /**
+     * Phase 2.8: regenerate an assistant response. Deletes the target message
+     * and everything after it (later tool results and assistant rows), then
+     * re-runs the last remaining user turn through the streaming pipeline.
+     * The user message is NOT re-inserted — it is already in the history.
+     */
+    fun regenerateResponse(
+        sessionId: String,
+        assistantMessageId: String,
+        isWebSearchActive: Boolean = false
+    ): Flow<GenerationEvent> = channelFlow {
+        val history = chatMessageDao.getMessagesForSessionSync(sessionId)
+        val targetIndex = history.indexOfLast { it.id == assistantMessageId }
+            .takeIf { it >= 0 }
+            ?: history.indexOfLast { it.role == "assistant" && it.toolCallsJson.isNullOrBlank() }
+
+        if (targetIndex < 0) {
+            throw IllegalStateException("No assistant response to regenerate.")
+        }
+
+        chatMessageDao.deleteMessages(history.drop(targetIndex))
+
+        runGenerationLoop(sessionId, isWebSearchActive) { send(it) }
+    }
+
+    /**
+     * The streamed tool-loop pipeline shared by [streamSendMessage] and
+     * [regenerateResponse]: build budgeted history, stream one turn, execute
+     * any `fetch_web_data` tool calls, re-stream, until a text-only response
+     * (or the iteration cap is hit).
+     */
+    private suspend fun runGenerationLoop(
+        sessionId: String,
+        isWebSearchActive: Boolean,
+        send: suspend (GenerationEvent) -> Unit
+    ) {
         val session = chatSessionDao.getSessionById(sessionId)
         val model = session?.modelName ?: preferencesManager.getModelSync()
 
@@ -133,97 +179,88 @@ open class ChatRepository(
         var loopCount = 0
         val maxLoops = 5
 
-        try {
-            while (loopCount < maxLoops) {
-                loopCount++
-                val historyEntities = chatMessageDao.getMessagesForSessionSync(sessionId)
-                val apiMessages = buildBudgetedApiMessages(historyEntities, model, isSearchAllowed)
+        while (loopCount < maxLoops) {
+            loopCount++
+            val historyEntities = chatMessageDao.getMessagesForSessionSync(sessionId)
+            val apiMessages = buildBudgetedApiMessages(historyEntities, model, isSearchAllowed)
 
-                val request = ChatCompletionRequest(
-                    model = model,
-                    messages = apiMessages,
-                    temperature = 0.7,
-                    tools = if (isSearchAllowed) listOf(fetchWebDataTool) else null
+            val request = ChatCompletionRequest(
+                model = model,
+                messages = apiMessages,
+                temperature = 0.7,
+                tools = if (isSearchAllowed) listOf(fetchWebDataTool) else null
+            )
+
+            val outcome = collectStreamedTurn(sessionId, request) { send(it) }
+
+            if (outcome.toolCalls.isNotEmpty()) {
+                // Intermediate turn: persist the assistant message carrying the
+                // tool calls (REPLACE overwrites the ~500 ms partial row, same id).
+                chatMessageDao.insertMessage(
+                    ChatMessageEntity(
+                        id = outcome.messageId,
+                        sessionId = sessionId,
+                        role = "assistant",
+                        content = outcome.content,
+                        timestamp = System.currentTimeMillis(),
+                        status = "SENT",
+                        toolCallsJson = gson.toJson(outcome.toolCalls)
+                    )
                 )
 
-                val outcome = collectStreamedTurn(sessionId, request) { send(it) }
-
-                if (outcome.toolCalls.isNotEmpty()) {
-                    // Intermediate turn: persist the assistant message carrying the
-                    // tool calls (REPLACE overwrites the ~500 ms partial row, same id).
-                    chatMessageDao.insertMessage(
-                        ChatMessageEntity(
-                            id = outcome.messageId,
-                            sessionId = sessionId,
-                            role = "assistant",
-                            content = outcome.content,
-                            timestamp = System.currentTimeMillis(),
-                            status = "SENT",
-                            toolCallsJson = gson.toJson(outcome.toolCalls)
-                        )
-                    )
-
-                    // Process each tool call
-                    for (toolCall in outcome.toolCalls) {
-                        if (toolCall.function.name == "fetch_web_data") {
-                            send(GenerationEvent.ToolCallStarted(sessionId, "fetch_web_data"))
-                            val url = parseUrlFromArgs(toolCall.function.arguments)
-                            val toolResultText = if (!url.isNullOrBlank()) {
-                                executeFetchWebData(url)
-                            } else {
-                                "Error: URL not found or invalid format in tool arguments."
-                            }
-
-                            // Insert the tool result message
-                            chatMessageDao.insertMessage(
-                                ChatMessageEntity(
-                                    id = UUID.randomUUID().toString(),
-                                    sessionId = sessionId,
-                                    role = "tool",
-                                    content = toolResultText,
-                                    timestamp = System.currentTimeMillis(),
-                                    status = "SENT",
-                                    toolCallId = toolCall.id,
-                                    name = "fetch_web_data"
-                                )
-                            )
-                            send(
-                                GenerationEvent.ToolCallEnded(
-                                    sessionId,
-                                    "fetch_web_data",
-                                    success = !toolResultText.startsWith("Error")
-                                )
-                            )
+                // Process each tool call
+                for (toolCall in outcome.toolCalls) {
+                    if (toolCall.function.name == "fetch_web_data") {
+                        send(GenerationEvent.ToolCallStarted(sessionId, "fetch_web_data"))
+                        val url = parseUrlFromArgs(toolCall.function.arguments)
+                        val toolResultText = if (!url.isNullOrBlank()) {
+                            executeFetchWebData(url)
+                        } else {
+                            "Error: URL not found or invalid format in tool arguments."
                         }
-                    }
-                    // Loop: re-stream with tool results now in history.
-                } else {
-                    // Final text response
-                    chatMessageDao.insertMessage(
-                        ChatMessageEntity(
-                            id = outcome.messageId,
-                            sessionId = sessionId,
-                            role = "assistant",
-                            content = outcome.content,
-                            timestamp = System.currentTimeMillis(),
-                            status = "SENT"
-                        )
-                    )
-                    return@channelFlow
-                }
-            }
 
-            chatMessageDao.updateMessageStatus(userMsgId, status = "ERROR")
-            throw IllegalStateException(
-                "Local model tool call loop reached max iterations ($maxLoops) without final response."
-            )
-        } catch (e: CancellationException) {
-            // Partial output was already persisted inside collectStreamedTurn.
-            throw e
-        } catch (e: Exception) {
-            chatMessageDao.updateMessageStatus(userMsgId, status = "ERROR")
-            throw e
+                        // Insert the tool result message
+                        chatMessageDao.insertMessage(
+                            ChatMessageEntity(
+                                id = UUID.randomUUID().toString(),
+                                sessionId = sessionId,
+                                role = "tool",
+                                content = toolResultText,
+                                timestamp = System.currentTimeMillis(),
+                                status = "SENT",
+                                toolCallId = toolCall.id,
+                                name = "fetch_web_data"
+                            )
+                        )
+                        send(
+                            GenerationEvent.ToolCallEnded(
+                                sessionId,
+                                "fetch_web_data",
+                                success = !toolResultText.startsWith("Error")
+                            )
+                        )
+                    }
+                }
+                // Loop: re-stream with tool results now in history.
+            } else {
+                // Final text response
+                chatMessageDao.insertMessage(
+                    ChatMessageEntity(
+                        id = outcome.messageId,
+                        sessionId = sessionId,
+                        role = "assistant",
+                        content = outcome.content,
+                        timestamp = System.currentTimeMillis(),
+                        status = "SENT"
+                    )
+                )
+                return
+            }
         }
+
+        throw IllegalStateException(
+            "Local model tool call loop reached max iterations ($maxLoops) without final response."
+        )
     }
 
     /** Result of one streamed turn: accumulated text plus flushed tool calls. */

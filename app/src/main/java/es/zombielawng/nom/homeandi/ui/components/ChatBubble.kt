@@ -53,6 +53,8 @@ import java.util.Locale
 fun ChatBubble(
     message: ChatMessageEntity,
     onAttachmentClick: (String) -> Unit = {},
+    /** Phase 2.8: re-run the turn this assistant message answered. */
+    onRegenerate: () -> Unit = {},
     /** Live reasoning text (from `reasoning_content` deltas); ephemeral, not persisted. */
     reasoning: String = "",
     /** True while this bubble is being streamed — thinking section starts expanded. */
@@ -208,6 +210,15 @@ fun ChatBubble(
                             showMenu = false
                         }
                     )
+                    if (!isUser) {
+                        DropdownMenuItem(
+                            text = { Text("Regenerate Response") },
+                            onClick = {
+                                showMenu = false
+                                onRegenerate()
+                            }
+                        )
+                    }
                     if (attachments.isNotEmpty()) {
                         DropdownMenuItem(
                             text = { Text("Copy Attachment URI(s)") },

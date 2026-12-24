@@ -448,17 +448,40 @@ class ChatViewModel(
             ChatWorker.KEY_WEB_SEARCH_ACTIVE to _uiState.value.isWebSearchActive
         )
 
+        enqueueGeneration(currentSession.id, data)
+    }
+
+    /**
+     * Phase 2.8: delete the given assistant response (and anything after it)
+     * and re-run the preceding user turn through the streaming pipeline.
+     */
+    fun regenerate(assistantMessageId: String) {
+        val currentSession = _uiState.value.activeSession ?: return
+        if (_uiState.value.isAnySessionGenerating) return
+
+        _uiState.update { it.copy(isGenerating = true, errorMessage = null) }
+
+        val data = androidx.work.workDataOf(
+            ChatWorker.KEY_SESSION_ID to currentSession.id,
+            ChatWorker.KEY_REGENERATE_MESSAGE_ID to assistantMessageId,
+            ChatWorker.KEY_WEB_SEARCH_ACTIVE to _uiState.value.isWebSearchActive
+        )
+
+        enqueueGeneration(currentSession.id, data)
+    }
+
+    private fun enqueueGeneration(sessionId: String, data: androidx.work.Data) {
         val request = androidx.work.OneTimeWorkRequestBuilder<ChatWorker>()
             .setInputData(data)
             .setExpedited(androidx.work.OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .addTag(TAG_CHAT_WORK)
-            .addTag("$TAG_PREFIX_SESSION${currentSession.id}")
+            .addTag("$TAG_PREFIX_SESSION$sessionId")
             .build()
 
         currentWorkRequestId = request.id
 
         workManager.enqueueUniqueWork(
-            "send_message_${currentSession.id}",
+            "send_message_$sessionId",
             androidx.work.ExistingWorkPolicy.REPLACE,
             request
         )

@@ -24,6 +24,7 @@ class ChatWorker(
         val sessionId = inputData.getString(KEY_SESSION_ID) ?: return@withContext Result.failure()
         val userPrompt = inputData.getString(KEY_USER_PROMPT) ?: ""
         val attachmentPaths = inputData.getStringArray(KEY_ATTACHMENTS)?.toList() ?: emptyList()
+        val regenerateMessageId = inputData.getString(KEY_REGENERATE_MESSAGE_ID)
 
         val app = applicationContext as HomeAndIApplication
         val repository = app.repository
@@ -37,12 +38,23 @@ class ChatWorker(
         // persists partial output on cancel/error; terminal events are
         // emitted here because only the worker knows the work lifecycle.
         try {
-            repository.streamSendMessage(
-                sessionId = sessionId,
-                userPrompt = userPrompt,
-                attachmentPaths = attachmentPaths,
-                isWebSearchActive = isWebSearchActive
-            ).collect { event ->
+            val flow = if (regenerateMessageId != null) {
+                // Phase 2.8: re-run the last user turn after deleting the
+                // targeted assistant response (and anything after it).
+                repository.regenerateResponse(
+                    sessionId = sessionId,
+                    assistantMessageId = regenerateMessageId,
+                    isWebSearchActive = isWebSearchActive
+                )
+            } else {
+                repository.streamSendMessage(
+                    sessionId = sessionId,
+                    userPrompt = userPrompt,
+                    attachmentPaths = attachmentPaths,
+                    isWebSearchActive = isWebSearchActive
+                )
+            }
+            flow.collect { event ->
                 GenerationBus.emit(event)
             }
             GenerationBus.emit(GenerationEvent.Done(sessionId))
@@ -98,6 +110,7 @@ class ChatWorker(
         const val KEY_ATTACHMENTS = "attachments"
         const val KEY_ERROR_MESSAGE = "error_message"
         const val KEY_WEB_SEARCH_ACTIVE = "web_search_active"
+        const val KEY_REGENERATE_MESSAGE_ID = "regenerate_message_id"
 
         fun enqueue(context: Context, sessionId: String, userPrompt: String, attachments: List<String>, isWebSearchActive: Boolean) {
             val data = workDataOf(

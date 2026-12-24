@@ -365,6 +365,63 @@ class ChatRepositoryTest {
         )
     }
 
+    // ---------- regenerateResponse (Phase 2.8) ----------
+
+    @Test
+    fun `regenerateResponse deletes target and later messages then re-streams without re-inserting the user message`() = runTest {
+        val sessionId = "session-regen"
+        stubSession(sessionId)
+
+        val userMsg = ChatMessageEntity(id = "u1", sessionId = sessionId, role = "user", content = "What is 2+2?", timestamp = 1000)
+        val target = ChatMessageEntity(id = "a1", sessionId = sessionId, role = "assistant", content = "old answer", timestamp = 2000)
+        val toolTurn = ChatMessageEntity(id = "a2", sessionId = sessionId, role = "assistant", content = "", timestamp = 3000, toolCallsJson = """[{"id":"c1","function":{"name":"fetch_web_data","arguments":"{}"}}]""")
+        val toolResult = ChatMessageEntity(id = "t1", sessionId = sessionId, role = "tool", content = "stuff", timestamp = 4000)
+        val fullHistory = listOf(userMsg, target, toolTurn, toolResult)
+
+        // First read: full history to compute the deletion; second read (inside
+        // the generation loop): post-deletion state.
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returnsMany
+            listOf(fullHistory, listOf(userMsg))
+
+        server.enqueue(sseResponse(sseBody(contentChunk("4, definitely"))))
+
+        repository.regenerateResponse(sessionId, assistantMessageId = "a1").collect { }
+
+        // Target + everything after it deleted; the user message survives
+        coVerify {
+            chatMessageDao.deleteMessages(match { msgs -> msgs.map { it.id } == listOf("a1", "a2", "t1") })
+        }
+
+        // The new answer is the only insertion — the user row was NOT re-inserted
+        val inserted = insertedMessages()
+        assertEquals(1, inserted.size)
+        assertEquals("assistant", inserted[0].role)
+        assertEquals("4, definitely", inserted[0].content)
+
+        // Request history = system prompt + the original user turn
+        val body = requestBodyOf(server.takeRequest())
+        val messages = body.getAsJsonArray("messages")
+        assertEquals(2, messages.size())
+        assertEquals("user", messages[1].asJsonObject.get("role").asString)
+        assertEquals("What is 2+2?", messages[1].asJsonObject.get("content").asString)
+    }
+
+    @Test
+    fun `regenerateResponse throws and deletes nothing when no assistant message exists`() = runTest {
+        val sessionId = "session-regen-empty"
+        stubSession(sessionId)
+        val userMsg = ChatMessageEntity(id = "u9", sessionId = sessionId, role = "user", content = "hi", timestamp = 1000)
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(userMsg)
+
+        try {
+            repository.regenerateResponse(sessionId, assistantMessageId = "missing").collect { }
+            throw AssertionError("Expected IllegalStateException")
+        } catch (e: IllegalStateException) {
+            assertTrue(e.message!!.contains("No assistant response"))
+        }
+        coVerify(exactly = 0) { chatMessageDao.deleteMessages(any()) }
+    }
+
     // ---------- Model management ----------
 
     @Test
