@@ -12,6 +12,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Error
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.ui.platform.LocalUriHandler
@@ -24,6 +26,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import android.widget.Toast
 import kotlinx.coroutines.launch
 import es.zombielawng.nom.homeandi.util.FileDownloadHelper
+import es.zombielawng.nom.homeandi.util.stripThinkingTags
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,6 +53,10 @@ import java.util.Locale
 fun ChatBubble(
     message: ChatMessageEntity,
     onAttachmentClick: (String) -> Unit = {},
+    /** Live reasoning text (from `reasoning_content` deltas); ephemeral, not persisted. */
+    reasoning: String = "",
+    /** True while this bubble is being streamed — thinking section starts expanded. */
+    isStreaming: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val isUser = message.role.lowercase() == "user"
@@ -141,11 +148,25 @@ fun ChatBubble(
                             }
                         }
 
+                        // Reasoning section (phase 2.6): collapsible, fed by live
+                        // reasoning_content deltas; expanded by default while streaming.
+                        if (!isUser && reasoning.isNotBlank()) {
+                            ThinkingSection(
+                                text = reasoning,
+                                isStreaming = isStreaming,
+                                modifier = Modifier.padding(bottom = 6.dp)
+                            )
+                        }
+
                         // Rich Text & Markdown Rendering
-                        MarkdownMessage(
-                            text = message.content,
-                            contentColor = contentColor
-                        )
+                        // (<think>/<thought> blocks are stripped — iOS parity)
+                        val displayContent = if (isUser) message.content else stripThinkingTags(message.content)
+                        if (displayContent.isNotBlank()) {
+                            MarkdownMessage(
+                                text = displayContent,
+                                contentColor = contentColor
+                            )
+                        }
 
 
 
@@ -415,5 +436,52 @@ private fun parseAttachments(json: String): List<String> {
         Gson().fromJson(json, type) ?: emptyList()
     } catch (e: Exception) {
         emptyList()
+    }
+}
+
+/**
+ * Collapsible "Thinking" section for assistant bubbles (Phase 2.6). Shows the
+ * model's live `reasoning_content`; starts expanded while the response is still
+ * streaming so thinking models visibly work, and can be collapsed any time.
+ */
+@Composable
+fun ThinkingSection(
+    text: String,
+    isStreaming: Boolean,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember(isStreaming) { mutableStateOf(isStreaming) }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clickable { expanded = !expanded }
+                .padding(vertical = 2.dp)
+        ) {
+            Text(
+                text = if (isStreaming) "Thinking…" else "Thought process",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (expanded) "Collapse thinking" else "Expand thinking",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                modifier = Modifier.size(16.dp)
+            )
+        }
+
+        if (expanded) {
+            Text(
+                text = text,
+                fontSize = 12.sp,
+                fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
     }
 }

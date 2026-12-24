@@ -21,7 +21,10 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import es.zombielawng.nom.homeandi.ui.components.ChatBubble
+import es.zombielawng.nom.homeandi.ui.components.TypingIndicator
 import es.zombielawng.nom.homeandi.ui.components.SessionDrawerContent
+import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
+import es.zombielawng.nom.homeandi.util.splitThinking
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
@@ -164,11 +167,24 @@ fun ChatScreen(
         }
     }
 
-    // Scroll to bottom when messages update or generation starts
-    LaunchedEffect(state.messages.size, state.isGenerating) {
-        val totalItems = state.messages.size + (if (state.isGenerating) 1 else 0)
+    // Scroll to bottom when messages update or generation starts. The
+    // generation row renders exactly one extra item while ANY session is
+    // generating (streaming bubble, typing dots or the other-session note).
+    LaunchedEffect(state.messages.size, state.isAnySessionGenerating) {
+        val totalItems = state.messages.size + (if (state.isAnySessionGenerating) 1 else 0)
         if (totalItems > 0) {
             listState.animateScrollToItem(totalItems - 1)
+        }
+    }
+
+    // Follow the live bubble while tokens stream in (instant, not animated:
+    // one scroll per throttled flush keeps it smooth).
+    LaunchedEffect(state.streamingContent.length, state.streamingReasoning.length) {
+        if (state.streamingSessionId != null && state.isAnySessionGenerating) {
+            val lastIndex = state.messages.size // 0-based index of the extra row
+            if (lastIndex >= 0) {
+                listState.scrollToItem(lastIndex)
+            }
         }
     }
 
@@ -407,33 +423,99 @@ fun ChatScreen(
                         }
 
                         if (state.isAnySessionGenerating) {
-                            item {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(16.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Start
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Text(
-                                        text = if (state.activeSession?.id == state.generatingSessionId) {
-                                            val modelName = getCleanModelName(state.activeSession?.modelName)
-                                            if (state.isWebSearchActive && state.isWebSearchEnabled) {
-                                                "$modelName + online search is thinking..."
-                                            } else {
-                                                "$modelName is thinking..."
+                            item(key = "generation_indicator") {
+                                val isStreamingThisSession = state.streamingSessionId != null &&
+                                    state.streamingSessionId == state.activeSession?.id
+                                val hasStreamedText = state.streamingContent.isNotEmpty() ||
+                                    state.streamingReasoning.isNotEmpty()
+
+                                when {
+                                    isStreamingThisSession && hasStreamedText -> {
+                                        // Live bubble: split inline <think>/<thought>
+                                        // blocks out of the body so they render in the
+                                        // Thinking section too (phase 2.6).
+                                        val split = remember(state.streamingContent) {
+                                            splitThinking(state.streamingContent)
+                                        }
+                                        val combinedReasoning = listOfNotNull(
+                                            state.streamingReasoning.takeIf { it.isNotBlank() },
+                                            split.thinking?.takeIf { it.isNotBlank() }
+                                        ).joinToString("\n")
+                                        val streamingTimestamp = remember { System.currentTimeMillis() }
+                                        ChatBubble(
+                                            message = ChatMessageEntity(
+                                                id = "streaming_${state.streamingSessionId}",
+                                                sessionId = state.activeSession?.id ?: "",
+                                                role = "assistant",
+                                                content = split.body,
+                                                timestamp = streamingTimestamp
+                                            ),
+                                            reasoning = combinedReasoning,
+                                            isStreaming = true
+                                        )
+                                    }
+
+                                    state.activeSession?.id == state.generatingSessionId -> {
+                                        // Active session, waiting for the first token:
+                                        // assistant avatar + typing dots (+ context line).
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 4.dp, horizontal = 12.dp),
+                                            verticalAlignment = Alignment.Top
+                                        ) {
+                                            Surface(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(RoundedCornerShape(16.dp)),
+                                                color = MaterialTheme.colorScheme.secondaryContainer
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Android,
+                                                    contentDescription = "Assistant Icon",
+                                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    modifier = Modifier.padding(6.dp)
+                                                )
                                             }
-                                        } else {
-                                            "Another conversation is processing. Please wait until it has finished or manually stop it."
-                                        },
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Column {
+                                                TypingIndicator()
+                                                val modelName = getCleanModelName(state.activeSession?.modelName)
+                                                val modelLine = if (state.isWebSearchActive && state.isWebSearchEnabled) {
+                                                    "$modelName + online search"
+                                                } else {
+                                                    modelName
+                                                }
+                                                Text(
+                                                    text = "$modelLine is thinking...",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.padding(top = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    else -> {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(16.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Start
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(20.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(modifier = Modifier.width(12.dp))
+                                            Text(
+                                                text = "Another conversation is processing. Please wait until it has finished or manually stop it.",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }

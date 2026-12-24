@@ -19,5 +19,11 @@ data class ChatScreenState(
     val isModelActionLoading: Boolean = false,
     val isScreenshotsEnabled: Boolean = true,
     val isWebSearchActive: Boolean = false,
-    val isWebSearchEnabled: Boolean = false
+    val isWebSearchEnabled: Boolean = false,
+    /** Session currently receiving streamed tokens (from GenerationBus), if any. */
+    val streamingSessionId: String? = null,
+    /** Accumulated live content of the streaming response. */
+    val streamingContent: String = "",
+    /** Accumulated live reasoning (reasoning_content) of the streaming response. */
+    val streamingReasoning: String = ""
 )

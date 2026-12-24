@@ -7,6 +7,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import es.zombielawng.nom.homeandi.data.GenerationBus
+import es.zombielawng.nom.homeandi.data.GenerationEvent
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.ModelData
@@ -14,6 +16,7 @@ import es.zombielawng.nom.homeandi.data.repository.ChatRepository
 import es.zombielawng.nom.homeandi.data.worker.ChatWorker
 import es.zombielawng.nom.homeandi.util.NetworkResult
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
@@ -30,14 +33,109 @@ class ChatViewModel(
     private var messageSubscriptionJob: Job? = null
     private var workStatusJob: Job? = null
     private var globalWorkStatusJob: Job? = null
+    private var generationBusJob: Job? = null
     private var pendingActiveSessionId: String? = null
     private var currentWorkRequestId: java.util.UUID? = null
+
+    // Phase 2.5: live streaming state. Deltas are buffered and flushed to the
+    // UI on a ~32 ms cadence so token-rate updates don't thrash recomposition.
+    private val pendingContent = StringBuilder()
+    private val pendingReasoning = StringBuilder()
+    private var streamingFlushJob: Job? = null
+    private var fallbackClearJob: Job? = null
+    private var awaitingPersistedMessage = false
 
     init {
         observeSessions()
         fetchLoadedModels()
         observeGlobalWorkStatus()
         observeScreenshotsEnabledSetting()
+        observeGenerationBus()
+    }
+
+    private fun observeGenerationBus() {
+        generationBusJob = viewModelScope.launch {
+            GenerationBus.events.collect { event ->
+                when (event) {
+                    is GenerationEvent.Delta -> {
+                        if (_uiState.value.streamingSessionId == null) {
+                            _uiState.update {
+                                it.copy(
+                                    streamingSessionId = event.sessionId,
+                                    streamingContent = "",
+                                    streamingReasoning = ""
+                                )
+                            }
+                        }
+                        pendingContent.append(event.content)
+                        pendingReasoning.append(event.reasoning)
+                        scheduleStreamingFlush()
+                    }
+                    is GenerationEvent.Done -> {
+                        flushPendingStreaming()
+                        // If the finalized message already landed in the Room
+                        // flow, swap over immediately; otherwise keep the live
+                        // bubble until it shows up (fallback timer as safety net).
+                        if (_uiState.value.messages.lastOrNull()?.role == "assistant") {
+                            clearStreamingState()
+                        } else {
+                            awaitingPersistedMessage = true
+                            fallbackClearJob?.cancel()
+                            fallbackClearJob = viewModelScope.launch {
+                                delay(FALLBACK_CLEAR_DELAY_MS)
+                                if (awaitingPersistedMessage) clearStreamingState()
+                            }
+                        }
+                    }
+                    is GenerationEvent.Error -> {
+                        flushPendingStreaming()
+                        clearStreamingState()
+                        _uiState.update { it.copy(errorMessage = event.message) }
+                    }
+                    is GenerationEvent.Cancelled -> {
+                        // The partial text is already persisted as a normal
+                        // message; drop the live bubble to avoid a duplicate.
+                        pendingContent.setLength(0)
+                        pendingReasoning.setLength(0)
+                        clearStreamingState()
+                    }
+                    is GenerationEvent.ToolCallStarted,
+                    is GenerationEvent.ToolCallEnded -> Unit // not surfaced in the transcript yet
+                }
+            }
+        }
+    }
+
+    private fun scheduleStreamingFlush() {
+        if (streamingFlushJob?.isActive == true) return
+        streamingFlushJob = viewModelScope.launch {
+            delay(STREAM_FLUSH_INTERVAL_MS)
+            flushPendingStreaming()
+        }
+    }
+
+    private fun flushPendingStreaming() {
+        streamingFlushJob?.cancel()
+        val content = pendingContent.toString()
+        val reasoning = pendingReasoning.toString()
+        pendingContent.setLength(0)
+        pendingReasoning.setLength(0)
+        if (content.isEmpty() && reasoning.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                streamingContent = it.streamingContent + content,
+                streamingReasoning = it.streamingReasoning + reasoning
+            )
+        }
+    }
+
+    private fun clearStreamingState() {
+        awaitingPersistedMessage = false
+        fallbackClearJob?.cancel()
+        streamingFlushJob?.cancel()
+        _uiState.update {
+            it.copy(streamingSessionId = null, streamingContent = "", streamingReasoning = "")
+        }
     }
 
     private fun observeScreenshotsEnabledSetting() {
@@ -107,9 +205,23 @@ class ChatViewModel(
         messageSubscriptionJob = viewModelScope.launch {
             repository.getMessagesForSession(sessionId).collect { messageList ->
                 val filteredList = messageList.filter { msg ->
-                    msg.role.lowercase() != "tool" && msg.toolCallsJson.isNullOrBlank()
+                    msg.role.lowercase() != "tool" &&
+                        msg.toolCallsJson.isNullOrBlank() &&
+                        // Hide in-flight partial rows (status STREAMING) while
+                        // the live streaming bubble renders them instead.
+                        msg.status != "STREAMING"
                 }
                 _uiState.update { it.copy(messages = filteredList) }
+
+                // Phase 2.5: after Done, keep the live bubble until the
+                // finalized assistant row lands in this session's flow, then
+                // clear it — the transcript swaps over without a visible gap.
+                if (awaitingPersistedMessage &&
+                    _uiState.value.streamingSessionId == sessionId &&
+                    filteredList.lastOrNull()?.role == "assistant"
+                ) {
+                    clearStreamingState()
+                }
             }
         }
         observeWorkStatus(sessionId)
@@ -359,6 +471,13 @@ class ChatViewModel(
     companion object {
         const val TAG_CHAT_WORK = "chat_work"
         const val TAG_PREFIX_SESSION = "session_id_"
+
+        /** UI refresh cadence for streamed tokens (~30 fps). */
+        private const val STREAM_FLUSH_INTERVAL_MS = 32L
+
+        /** Safety net: clear the live bubble this long after Done if the
+         * finalized message never shows up in the Room flow. */
+        private const val FALLBACK_CLEAR_DELAY_MS = 2500L
     }
 
     class Factory(
