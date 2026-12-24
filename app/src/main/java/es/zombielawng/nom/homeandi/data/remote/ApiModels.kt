@@ -11,8 +11,17 @@ data class ChatCompletionRequest(
     @SerializedName("temperature") val temperature: Double = 0.7,
     @SerializedName("max_tokens") val maxTokens: Int? = null,
     @SerializedName("stream") val stream: Boolean = false,
+    @SerializedName("stream_options") val streamOptions: StreamOptions? = null,
     @SerializedName("tools") val tools: List<ChatToolDefinition>? = null,
     @SerializedName("tool_choice") val toolChoice: String? = null
+)
+
+/**
+ * SSE streaming options (OpenAI `stream_options`). `include_usage` makes the
+ * server emit a final usage chunk when the stream completes.
+ */
+data class StreamOptions(
+    @SerializedName("include_usage") val includeUsage: Boolean = true
 )
 
 /**
@@ -74,6 +83,44 @@ data class Usage(
     @SerializedName("prompt_tokens") val promptTokens: Int,
     @SerializedName("completion_tokens") val completionTokens: Int,
     @SerializedName("total_tokens") val totalTokens: Int
+)
+
+/**
+ * SSE streaming chunk (OpenAI Chat Completions with `stream: true`).
+ * Mirrors iOS `ChatCompletionChunk` in OpenAIModels.swift.
+ */
+data class ChatCompletionChunk(
+    @SerializedName("id") val id: String? = null,
+    @SerializedName("model") val model: String? = null,
+    @SerializedName("choices") val choices: List<StreamChoice>? = null,
+    @SerializedName("usage") val usage: Usage? = null
+)
+
+data class StreamChoice(
+    @SerializedName("index") val index: Int = 0,
+    @SerializedName("delta") val delta: MessageDelta? = null,
+    @SerializedName("finish_reason") val finishReason: String? = null
+)
+
+data class MessageDelta(
+    @SerializedName("role") val role: String? = null,
+    @SerializedName("content") val content: String? = null,
+    /** Reasoning trace for thinking models (oMLX/DeepSeek-style `reasoning_content`). */
+    @SerializedName("reasoning_content") val reasoningContent: String? = null,
+    @SerializedName("tool_calls") val toolCalls: List<ToolCallDelta>? = null
+)
+
+/** Incremental tool-call chunk; [index] groups argument fragments of one call. */
+data class ToolCallDelta(
+    @SerializedName("index") val index: Int? = null,
+    @SerializedName("id") val id: String? = null,
+    @SerializedName("type") val type: String? = null,
+    @SerializedName("function") val function: FunctionDelta? = null
+)
+
+data class FunctionDelta(
+    @SerializedName("name") val name: String? = null,
+    @SerializedName("arguments") val arguments: String? = null
 )
 
 data class ChatToolDefinition(

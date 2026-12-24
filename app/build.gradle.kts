@@ -51,6 +51,13 @@ android {
             excludes += "/META-INF/DEPENDENCIES"
         }
     }
+    testOptions {
+        unitTests {
+            // SseChunkAccumulator logs via android.util.Log on malformed/oversized
+            // SSE lines; unit tests need the no-op stub instead of a crash.
+            isReturnDefaultValues = true
+        }
+    }
 }
 
 dependencies {
