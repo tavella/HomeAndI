@@ -1,6 +1,7 @@
 package es.zombielawng.nom.homeandi
 
 import android.app.Application
+import es.zombielawng.nom.homeandi.BuildConfig
 import es.zombielawng.nom.homeandi.data.local.AppDatabase
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.DynamicUrlInterceptor
@@ -42,7 +43,16 @@ class HomeAndIApplication : Application() {
         dynamicUrlInterceptor = DynamicUrlInterceptor(preferencesManager)
 
         val loggingInterceptor = HttpLoggingInterceptor().apply {
-            level = HttpLoggingInterceptor.Level.BODY
+            // Phase 1.3: full bodies only in debug builds; release logs basic
+            // request/response metadata with auth headers redacted, so no
+            // credential ever reaches logcat.
+            level = if (BuildConfig.DEBUG) {
+                HttpLoggingInterceptor.Level.BODY
+            } else {
+                HttpLoggingInterceptor.Level.BASIC
+            }
+            redactHeader("Authorization")
+            redactHeader("x-goog-api-key")
         }
 
         val okHttpClient = OkHttpClient.Builder()
