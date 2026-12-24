@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -170,21 +171,37 @@ fun ChatScreen(
     // Scroll to bottom when messages update or generation starts. The
     // generation row renders exactly one extra item while ANY session is
     // generating (streaming bubble, typing dots or the other-session note).
+    // Index-aligned scrolling stops at the TOP of the last item, so when the
+    // new message is taller than the viewport (e.g. the Done swap replacing a
+    // long live bubble) keep scrolling until its realized bottom is visible.
     LaunchedEffect(state.messages.size, state.isAnySessionGenerating) {
         val totalItems = state.messages.size + (if (state.isAnySessionGenerating) 1 else 0)
         if (totalItems > 0) {
-            listState.animateScrollToItem(totalItems - 1)
+            listState.scrollToItem(totalItems - 1)
+            // Let the last item measure before draining the scroll range.
+            kotlinx.coroutines.delay(50)
+            var scrolled = 1f
+            while (scrolled > 0f) {
+                scrolled = listState.scrollBy(20_000f)
+            }
         }
     }
 
-    // Follow the live bubble while tokens stream in (instant, not animated:
-    // one scroll per throttled flush keeps it smooth).
+    // Follow the live bubble while tokens stream in. The streaming item grows
+    // taller than the viewport, so index-aligned scrolling only reaches its
+    // top edge — keep scrolling until the realized bottom (the newest token)
+    // is visible. Only pins while already near the bottom, so scrolling up to
+    // read history is never fought.
     LaunchedEffect(state.streamingContent.length, state.streamingReasoning.length) {
-        if (state.streamingSessionId != null && state.isAnySessionGenerating) {
-            val lastIndex = state.messages.size // 0-based index of the extra row
-            if (lastIndex >= 0) {
-                listState.scrollToItem(lastIndex)
-            }
+        if (state.streamingSessionId == null || !state.isAnySessionGenerating) return@LaunchedEffect
+        val info = listState.layoutInfo
+        val lastIndex = info.totalItemsCount - 1
+        val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: return@LaunchedEffect
+        if (lastIndex < 0 || lastVisible < lastIndex) return@LaunchedEffect
+        listState.scrollToItem(lastIndex)
+        var scrolled = 1f
+        while (scrolled > 0f) {
+            scrolled = listState.scrollBy(20_000f)
         }
     }
 
