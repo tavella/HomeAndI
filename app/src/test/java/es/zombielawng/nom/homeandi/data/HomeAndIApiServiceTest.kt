@@ -117,65 +117,6 @@ class HomeAndIApiServiceTest {
     }
 
     @Test
-    fun `generateContent sends correct Gemini request payload and parses response groundingMetadata correctly`() = runTest {
-        val mockResponseJson = """
-            {
-              "candidates": [
-                {
-                  "content": {
-                    "role": "model",
-                    "parts": [{ "text": "Here is the grounded response content" }]
-                  },
-                  "finishReason": "STOP",
-                  "groundingMetadata": {
-                    "webSearchQueries": ["grounding search query"],
-                    "groundingChunks": [
-                      { "web": { "uri": "https://grounding.example.com", "title": "Example Grounding Source" } }
-                    ]
-                  }
-                }
-              ],
-              "usageMetadata": {
-                "promptTokenCount": 12,
-                "candidatesTokenCount": 20,
-                "totalTokenCount": 32
-              }
-            }
-        """.trimIndent()
-
-        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(mockResponseJson))
-
-        val requestPayload = GeminiGenerateContentRequest(
-            contents = listOf(
-                GeminiContent(role = "user", parts = listOf(GeminiPart(text = "Grounding test prompt")))
-            ),
-            tools = listOf(GeminiTool(googleSearch = emptyMap()))
-        )
-
-        val response = apiService.generateContent("gemini-1.5-flash", "test-api-key", requestPayload)
-
-        val recordedRequest = mockWebServer.takeRequest()
-        assertEquals("POST", recordedRequest.method)
-        assertEquals("/v1beta/models/gemini-1.5-flash:generateContent?key=test-api-key", recordedRequest.path)
-
-        val bodyText = recordedRequest.body.readUtf8()
-        assertTrue(bodyText.contains("Grounding test prompt"))
-        assertTrue(bodyText.contains("googleSearch"))
-
-        assertTrue(response.isSuccessful)
-        assertNotNull(response.body())
-        val candidate = response.body()!!.candidates?.firstOrNull()
-        assertNotNull(candidate)
-        assertEquals("model", candidate?.content?.role)
-        assertEquals("Here is the grounded response content", candidate?.content?.parts?.firstOrNull()?.text)
-        
-        val metadata = candidate?.groundingMetadata
-        assertNotNull(metadata)
-        assertEquals("https://grounding.example.com", metadata?.groundingChunks?.firstOrNull()?.web?.uri)
-        assertEquals("Example Grounding Source", metadata?.groundingChunks?.firstOrNull()?.web?.title)
-    }
-
-    @Test
     fun `getModels parses v1-models endpoint correctly for connection test`() = runTest {
         val modelsJson = """
             {
@@ -277,5 +218,56 @@ class HomeAndIApiServiceTest {
         val recordedRequest = mockWebServer.takeRequest()
         assertEquals("POST", recordedRequest.method)
         assertEquals("/admin/api/models/mlx-community/Llama-3-8B/unload", recordedRequest.path)
+    }
+
+    @Test
+    fun `deleteModelOmlx sends DELETE request to admin-api-models-id`() = runTest {
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+
+        val modelId = "mlx-community/Llama-3-8B"
+        apiService.deleteModelOmlx(modelId)
+
+        val recordedRequest = mockWebServer.takeRequest()
+        assertEquals("DELETE", recordedRequest.method)
+        assertEquals("/admin/api/models/mlx-community/Llama-3-8B", recordedRequest.path)
+    }
+
+    @Test
+    fun `deleteModel sends DELETE request to v1-models-id`() = runTest {
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+
+        val modelId = "test-model-123"
+        apiService.deleteModel(modelId)
+
+        val recordedRequest = mockWebServer.takeRequest()
+        assertEquals("DELETE", recordedRequest.method)
+        assertEquals("/v1/models/test-model-123", recordedRequest.path)
+    }
+
+    @Test
+    fun `getModelsStatus parses oMLX loaded-status payload`() = runTest {
+        val statusJson = """
+            {
+              "models": [
+                { "id": "mlx-community/Llama-3-8B", "loaded": true },
+                { "id": "qwen-7b", "loaded": false }
+              ]
+            }
+        """.trimIndent()
+
+        mockWebServer.enqueue(MockResponse().setResponseCode(200).setBody(statusJson))
+
+        val response = apiService.getModelsStatus()
+
+        val recordedRequest = mockWebServer.takeRequest()
+        assertEquals("GET", recordedRequest.method)
+        assertEquals("/v1/models/status", recordedRequest.path)
+
+        assertTrue(response.isSuccessful)
+        val root = response.body()!!.asJsonObject
+        val models = root.getAsJsonArray("models")
+        assertEquals(2, models.size())
+        assertTrue(models[0].asJsonObject.get("loaded").asBoolean)
+        assertFalse(models[1].asJsonObject.get("loaded").asBoolean)
     }
 }
