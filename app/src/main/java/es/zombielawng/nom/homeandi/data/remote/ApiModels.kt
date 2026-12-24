@@ -109,22 +109,6 @@ data class ChatToolCallFunction(
     @SerializedName("arguments") val arguments: String
 )
 
-data class WebSearchRequest(
-    @SerializedName("query") val query: String
-)
-
-data class WebSearchResponse(
-    @SerializedName("ok") val ok: Boolean,
-    @SerializedName("provider") val provider: String?,
-    @SerializedName("results") val results: List<WebSearchResult>?
-)
-
-data class WebSearchResult(
-    @SerializedName("title") val title: String?,
-    @SerializedName("url") val url: String?,
-    @SerializedName("snippet") val snippet: String?
-)
-
 /**
  * Model Discovery / Ping Response Payload
  */
@@ -185,15 +169,6 @@ data class ModelLoadRequest(
 
 data class ModelUnloadRequest(
     @SerializedName("instance_id") val instanceId: String
-)
-
-data class OmlxModelLoadRequest(
-    @SerializedName("model_path") val modelPath: String,
-    @SerializedName("gguf_variant") val ggufVariant: String? = null
-)
-
-data class OmlxModelUnloadRequest(
-    @SerializedName("model_path") val modelPath: String
 )
 
 
