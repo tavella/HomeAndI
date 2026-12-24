@@ -8,7 +8,7 @@ import androidx.room.RoomDatabase
 @Database(
     entities = [ChatSessionEntity::class, ChatMessageEntity::class],
     version = 4,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
 
