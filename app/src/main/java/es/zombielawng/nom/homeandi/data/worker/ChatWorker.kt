@@ -9,6 +9,8 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.*
 import es.zombielawng.nom.homeandi.HomeAndIApplication
+import es.zombielawng.nom.homeandi.data.AttachmentCodec
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.GenerationBus
 import es.zombielawng.nom.homeandi.data.GenerationEvent
 import kotlinx.coroutines.CancellationException
@@ -23,7 +25,7 @@ class ChatWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val sessionId = inputData.getString(KEY_SESSION_ID) ?: return@withContext Result.failure()
         val userPrompt = inputData.getString(KEY_USER_PROMPT) ?: ""
-        val attachmentPaths = inputData.getStringArray(KEY_ATTACHMENTS)?.toList() ?: emptyList()
+        val attachments = AttachmentCodec.decode(inputData.getString(KEY_ATTACHMENTS_JSON))
         val regenerateMessageId = inputData.getString(KEY_REGENERATE_MESSAGE_ID)
 
         val app = applicationContext as HomeAndIApplication
@@ -50,7 +52,7 @@ class ChatWorker(
                 repository.streamSendMessage(
                     sessionId = sessionId,
                     userPrompt = userPrompt,
-                    attachmentPaths = attachmentPaths,
+                    attachments = attachments,
                     isWebSearchActive = isWebSearchActive
                 )
             }
@@ -107,16 +109,16 @@ class ChatWorker(
     companion object {
         const val KEY_SESSION_ID = "session_id"
         const val KEY_USER_PROMPT = "user_prompt"
-        const val KEY_ATTACHMENTS = "attachments"
+        const val KEY_ATTACHMENTS_JSON = "attachments_json"
         const val KEY_ERROR_MESSAGE = "error_message"
         const val KEY_WEB_SEARCH_ACTIVE = "web_search_active"
         const val KEY_REGENERATE_MESSAGE_ID = "regenerate_message_id"
 
-        fun enqueue(context: Context, sessionId: String, userPrompt: String, attachments: List<String>, isWebSearchActive: Boolean) {
+        fun enqueue(context: Context, sessionId: String, userPrompt: String, attachments: List<AttachmentRecord>, isWebSearchActive: Boolean) {
             val data = workDataOf(
                 KEY_SESSION_ID to sessionId,
                 KEY_USER_PROMPT to userPrompt,
-                KEY_ATTACHMENTS to attachments.toTypedArray(),
+                KEY_ATTACHMENTS_JSON to AttachmentCodec.encode(attachments),
                 KEY_WEB_SEARCH_ACTIVE to isWebSearchActive
             )
 

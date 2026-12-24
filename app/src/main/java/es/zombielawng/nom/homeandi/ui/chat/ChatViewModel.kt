@@ -7,6 +7,8 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import es.zombielawng.nom.homeandi.data.AttachmentCodec
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.GenerationBus
 import es.zombielawng.nom.homeandi.data.GenerationEvent
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
@@ -14,6 +16,7 @@ import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.ModelData
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
 import es.zombielawng.nom.homeandi.data.worker.ChatWorker
+import es.zombielawng.nom.homeandi.util.DiagnosticDataProcessor
 import es.zombielawng.nom.homeandi.util.NetworkResult
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -410,23 +413,54 @@ class ChatViewModel(
         _uiState.update { it.copy(isWebSearchActive = !it.isWebSearchActive) }
     }
 
-    fun addAttachment(path: String) {
-        if (path.isBlank()) return
+    fun addAttachment(record: AttachmentRecord) {
+        if (record.path.isBlank() && record.extractedText.isNullOrBlank()) return
+        // Phase 3.2: iOS parity — max 5 photos per message, error banner past the cap.
+        if (record.isImage) {
+            val imageCount = _uiState.value.pendingAttachments.count { it.isImage }
+            if (imageCount >= MAX_IMAGE_ATTACHMENTS) {
+                _uiState.update {
+                    it.copy(errorMessage = "You can attach up to $MAX_IMAGE_ATTACHMENTS photos per message.")
+                }
+                return
+            }
+        }
         _uiState.update { state ->
-            val updated = state.pendingAttachments.toMutableList().apply { add(path) }
+            state.copy(pendingAttachments = state.pendingAttachments + record)
+        }
+    }
+
+    /**
+     * Phase 3.4: paste heuristic fired — clean the pasted text and attach it
+     * as a document attachment with a suggested filename (iOS parity).
+     */
+    fun addPastedTextAttachment(text: String) {
+        val cleaned = DiagnosticDataProcessor.cleanCSV(text = text)
+        if (cleaned.isBlank()) return
+        addAttachment(
+            AttachmentRecord(
+                path = "",
+                type = AttachmentRecord.TYPE_DOCUMENT,
+                fileName = DiagnosticDataProcessor.suggestedFileName(text),
+                sizeBytes = cleaned.toByteArray(Charsets.UTF_8).size.toLong(),
+                extractedText = cleaned
+            )
+        )
+    }
+
+    fun reportAttachmentError(message: String) {
+        _uiState.update { it.copy(errorMessage = message) }
+    }
+
+    fun removeAttachment(record: AttachmentRecord) {
+        _uiState.update { state ->
+            val updated = state.pendingAttachments.toMutableList().apply { remove(record) }
             state.copy(pendingAttachments = updated)
         }
     }
 
-    fun removeAttachment(path: String) {
-        _uiState.update { state ->
-            val updated = state.pendingAttachments.toMutableList().apply { remove(path) }
-            state.copy(pendingAttachments = updated)
-        }
-    }
-
-    fun openAttachment(path: String) {
-        _uiState.update { it.copy(viewingAttachment = path) }
+    fun openAttachment(record: AttachmentRecord) {
+        _uiState.update { it.copy(viewingAttachment = record) }
     }
 
     fun closeAttachment() {
@@ -444,7 +478,7 @@ class ChatViewModel(
         val data = androidx.work.workDataOf(
             ChatWorker.KEY_SESSION_ID to currentSession.id,
             ChatWorker.KEY_USER_PROMPT to userText,
-            ChatWorker.KEY_ATTACHMENTS to attachments.toTypedArray(),
+            ChatWorker.KEY_ATTACHMENTS_JSON to AttachmentCodec.encode(attachments),
             ChatWorker.KEY_WEB_SEARCH_ACTIVE to _uiState.value.isWebSearchActive
         )
 
@@ -494,6 +528,9 @@ class ChatViewModel(
     companion object {
         const val TAG_CHAT_WORK = "chat_work"
         const val TAG_PREFIX_SESSION = "session_id_"
+
+        /** Phase 3.2: iOS parity — maximum photos per message. */
+        const val MAX_IMAGE_ATTACHMENTS = 5
 
         /** UI refresh cadence for streamed tokens (~30 fps). */
         private const val STREAM_FLUSH_INTERVAL_MS = 32L

@@ -49,6 +49,13 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/INDEX.LIST"
             excludes += "/META-INF/DEPENDENCIES"
+            // pdfbox-android bundles a signed BouncyCastle jar; its
+            // signature files conflict with the APK signature (Phase 3.3).
+            excludes += "/META-INF/*.SF"
+            excludes += "/META-INF/*.DSA"
+            excludes += "/META-INF/*.EC"
+            excludes += "/META-INF/NOTICE*"
+            excludes += "/META-INF/LICENSE*"
         }
     }
     testOptions {
@@ -93,6 +100,9 @@ dependencies {
 
     // Coil Image Loading
     implementation(libs.coil.compose)
+
+    // PDF text extraction for document attachments (Phase 3.3, plan D7)
+    implementation(libs.pdfbox.android)
 
 
     // Testing

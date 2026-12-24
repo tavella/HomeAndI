@@ -40,7 +40,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
+import android.content.Context
 import android.content.pm.PackageManager
+import android.provider.OpenableColumns
 import android.Manifest
 import android.os.Build
 import android.net.Uri
@@ -49,10 +51,15 @@ import java.io.File
 import java.util.UUID
 import coil.compose.AsyncImage
 import es.zombielawng.nom.homeandi.ui.components.AttachmentViewer
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.remote.ModelData
+import es.zombielawng.nom.homeandi.util.DiagnosticDataProcessor
+import es.zombielawng.nom.homeandi.util.DocumentTextExtractor
+import android.widget.Toast
 import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,12 +87,25 @@ fun ChatScreen(
     // Launchers for attachments
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
-        onResult = { uri -> uri?.let { viewModel.addAttachment(it.toString()) } }
+        onResult = { uri ->
+            uri?.let { viewModel.addAttachment(buildImageRecord(context, it)) }
+        }
     )
 
     val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent(),
-        onResult = { uri -> uri?.let { viewModel.addAttachment(it.toString()) } }
+        contract = ActivityResultContracts.OpenDocument(),
+        onResult = { uri ->
+            uri?.let { picked ->
+                scope.launch {
+                    // Phase 3.3: 50 MB cap + text/PDF extraction off the main thread.
+                    val result = withContext(Dispatchers.IO) {
+                        DocumentTextExtractor.attachFromUri(context, picked)
+                    }
+                    result.onSuccess { record -> viewModel.addAttachment(record) }
+                        .onFailure { e -> viewModel.reportAttachmentError(e.message ?: "Could not attach file.") }
+                }
+            }
+        }
     )
 
     var cameraImageUri by remember { mutableStateOf<Uri?>(null) }
@@ -93,7 +113,17 @@ fun ChatScreen(
         contract = ActivityResultContracts.TakePicture(),
         onResult = { success ->
             if (success) {
-                cameraImageUri?.let { viewModel.addAttachment(it.toString()) }
+                cameraImageUri?.let { uri ->
+                    val file = File(uri.path ?: "")
+                    viewModel.addAttachment(
+                        AttachmentRecord(
+                            path = uri.toString(),
+                            type = AttachmentRecord.TYPE_IMAGE,
+                            fileName = if (file.exists()) file.name else "camera_${UUID.randomUUID()}.jpg",
+                            sizeBytes = if (file.exists()) file.length() else 0
+                        )
+                    )
+                }
             }
         }
     )
@@ -552,7 +582,7 @@ fun ChatScreen(
                     }
                 }
 
-                // Pending Attachment Thumbnails
+                // Pending Attachment Thumbnails (images) / chips (documents)
                 if (state.pendingAttachments.isNotEmpty()) {
                     LazyRow(
                         modifier = Modifier
@@ -560,19 +590,53 @@ fun ChatScreen(
                             .padding(horizontal = 16.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(state.pendingAttachments) { path ->
+                        items(state.pendingAttachments) { record ->
                             Box {
-                                AsyncImage(
-                                    model = path,
-                                    contentDescription = "Pending Attachment",
-                                    modifier = Modifier
-                                        .size(60.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable { viewModel.openAttachment(path) },
-                                    contentScale = ContentScale.Crop
-                                )
+                                if (record.isImage) {
+                                    AsyncImage(
+                                        model = record.path,
+                                        contentDescription = "Pending Image Attachment",
+                                        modifier = Modifier
+                                            .size(60.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { viewModel.openAttachment(record) },
+                                        contentScale = ContentScale.Crop
+                                    )
+                                } else {
+                                    Surface(
+                                        modifier = Modifier
+                                            .height(60.dp)
+                                            .widthIn(max = 160.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { viewModel.openAttachment(record) },
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                        border = androidx.compose.foundation.BorderStroke(
+                                            1.dp, MaterialTheme.colorScheme.outlineVariant
+                                        )
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 10.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Description,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                text = record.fileName,
+                                                fontSize = 12.sp,
+                                                maxLines = 2,
+                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
                                 IconButton(
-                                    onClick = { viewModel.removeAttachment(path) },
+                                    onClick = { viewModel.removeAttachment(record) },
                                     modifier = Modifier
                                         .size(20.dp)
                                         .align(Alignment.TopEnd)
@@ -602,13 +666,22 @@ fun ChatScreen(
                             .fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Attachment Button
+                        // Attachment Button (Phase 3.2: "N/5" image counter, iOS parity)
                         IconButton(onClick = { showAttachmentDialog = true }) {
-                            Icon(
-                                imageVector = Icons.Rounded.AttachFile,
-                                contentDescription = "Add Multimodal Attachment",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
+                            val pendingImageCount = state.pendingAttachments.count { it.isImage }
+                            BadgedBox(
+                                badge = {
+                                    if (pendingImageCount > 0) {
+                                        Badge { Text("$pendingImageCount/${ChatViewModel.MAX_IMAGE_ATTACHMENTS}") }
+                                    }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AttachFile,
+                                    contentDescription = "Add Multimodal Attachment",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
                         }
 
                         // Web Search Toggle
@@ -625,7 +698,25 @@ fun ChatScreen(
                         // Text Prompt Input
                         OutlinedTextField(
                             value = inputTextFieldValue,
-                            onValueChange = { inputTextFieldValue = it },
+                            onValueChange = { newValue ->
+                                // Phase 3.4: the Android IME exposes no paste event, so
+                                // approximate the iOS explicit paste action: when the field
+                                // grows at its end, run the attachment heuristic on just
+                                // the appended delta (typed keystrokes are single-char
+                                // deltas and never trip it).
+                                val previous = inputTextFieldValue.text
+                                var attachedAsDocument = false
+                                if (newValue.text.length > previous.length && newValue.text.startsWith(previous)) {
+                                    val appended = newValue.text.substring(previous.length)
+                                    if (DiagnosticDataProcessor.shouldAttachAsDocument(text = appended)) {
+                                        viewModel.addPastedTextAttachment(appended)
+                                        inputTextFieldValue = TextFieldValue("")
+                                        Toast.makeText(context, "Large content attached as a document", Toast.LENGTH_SHORT).show()
+                                        attachedAsDocument = true
+                                    }
+                                }
+                                if (!attachedAsDocument) inputTextFieldValue = newValue
+                            },
                             placeholder = { Text("How can HomeAndI help?") },
                             singleLine = false,
                             modifier = Modifier
@@ -755,7 +846,8 @@ fun ChatScreen(
 
                     Button(
                         onClick = {
-                            filePickerLauncher.launch("*/*")
+                            // Phase 3.3: text-like formats, JSON and PDF (plan: .txt/.md/.json/source/.pdf).
+                            filePickerLauncher.launch(arrayOf("text/*", "application/json", "application/pdf"))
                             showAttachmentDialog = false
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -777,9 +869,9 @@ fun ChatScreen(
     }
 
     // Attachment Viewer Overlay
-    state.viewingAttachment?.let { path ->
+    state.viewingAttachment?.let { record ->
         AttachmentViewer(
-            path = path,
+            record = record,
             onDismiss = { viewModel.closeAttachment() }
         )
     }
@@ -990,5 +1082,37 @@ private fun getCleanModelName(modelId: String?): String {
     }
     
     return parts[0].replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+}
+
+/**
+ * Builds an [AttachmentRecord] for a picked photo: best-effort display name and
+ * size from SAF metadata, falling back to the URI's last path segment.
+ */
+private fun buildImageRecord(context: Context, uri: Uri): AttachmentRecord {
+    var name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+        ?: "photo_${UUID.randomUUID()}.jpg"
+    var sizeBytes = 0L
+    runCatching {
+        context.contentResolver
+            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0) {
+                        cursor.getString(nameIndex)?.takeIf { it.isNotBlank() }?.let { name = it }
+                    }
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        sizeBytes = cursor.getLong(sizeIndex)
+                    }
+                }
+            }
+    }
+    return AttachmentRecord(
+        path = uri.toString(),
+        type = AttachmentRecord.TYPE_IMAGE,
+        fileName = name,
+        sizeBytes = sizeBytes
+    )
 }
 

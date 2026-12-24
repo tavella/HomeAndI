@@ -6,6 +6,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
@@ -111,17 +112,69 @@ class ChatViewModelTest {
 
     @Test
     fun `addAttachment and removeAttachment update pendingAttachments list`() {
-        viewModel.addAttachment("/path/to/image.png")
-        assertEquals(listOf("/path/to/image.png"), viewModel.uiState.value.pendingAttachments)
+        val record = AttachmentRecord(
+            path = "/path/to/image.png",
+            type = AttachmentRecord.TYPE_IMAGE,
+            fileName = "image.png"
+        )
+        viewModel.addAttachment(record)
+        assertEquals(listOf(record), viewModel.uiState.value.pendingAttachments)
 
-        viewModel.removeAttachment("/path/to/image.png")
+        viewModel.removeAttachment(record)
         assertTrue(viewModel.uiState.value.pendingAttachments.isEmpty())
     }
 
     @Test
+    fun `image attachments are capped at MAX_IMAGE_ATTACHMENTS with an error message`() {
+        repeat(ChatViewModel.MAX_IMAGE_ATTACHMENTS) { index ->
+            viewModel.addAttachment(
+                AttachmentRecord(
+                    path = "/path/photo_$index.jpg",
+                    type = AttachmentRecord.TYPE_IMAGE,
+                    fileName = "photo_$index.jpg"
+                )
+            )
+        }
+        assertEquals(ChatViewModel.MAX_IMAGE_ATTACHMENTS, viewModel.uiState.value.pendingAttachments.size)
+        assertNull(viewModel.uiState.value.errorMessage)
+
+        // The 6th photo is rejected with a user-facing error (Phase 3.2, iOS parity).
+        viewModel.addAttachment(
+            AttachmentRecord(
+                path = "/path/photo_overflow.jpg",
+                type = AttachmentRecord.TYPE_IMAGE,
+                fileName = "photo_overflow.jpg"
+            )
+        )
+        assertEquals(ChatViewModel.MAX_IMAGE_ATTACHMENTS, viewModel.uiState.value.pendingAttachments.size)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun `addPastedTextAttachment cleans CSV and stores it as a document record`() {
+        val pasted = "\"\",\"\",\"\"\n\"time\",\"temp\"\n2024-01-01T00:00,21.5\n" +
+            "2024-01-01T00:05,21.6\n2024-01-01T00:10,21.7"
+        viewModel.addPastedTextAttachment(pasted)
+
+        val pending = viewModel.uiState.value.pendingAttachments
+        assertEquals(1, pending.size)
+        val record = pending.first()
+        assertEquals(AttachmentRecord.TYPE_DOCUMENT, record.type)
+        assertEquals("", record.path) // pasted text has no file on disk
+        assertFalse(record.extractedText.isNullOrBlank())
+        // Empty delimiter rows are stripped by cleanCSV.
+        assertFalse(record.extractedText!!.contains("\"\",\"\",\"\""))
+    }
+
+    @Test
     fun `openAttachment and closeAttachment update viewingAttachment state`() {
-        viewModel.openAttachment("/path/to/view.jpg")
-        assertEquals("/path/to/view.jpg", viewModel.uiState.value.viewingAttachment)
+        val record = AttachmentRecord(
+            path = "/path/to/view.jpg",
+            type = AttachmentRecord.TYPE_IMAGE,
+            fileName = "view.jpg"
+        )
+        viewModel.openAttachment(record)
+        assertEquals(record, viewModel.uiState.value.viewingAttachment)
 
         viewModel.closeAttachment()
         assertNull(viewModel.uiState.value.viewingAttachment)

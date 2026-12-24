@@ -47,3 +47,12 @@
 -keep class es.zombielawng.nom.homeandi.data.remote.** { *; }
 
 -dontwarn com.google.gson.**
+
+# --- PdfBox-Android (Phase 3.3) ---
+# Text extraction only; font rendering paths are never reached on Android.
+-dontwarn org.apache.pdfbox.**
+-dontwarn org.apache.fontbox.**
+-dontwarn org.bouncycastle.**
+# JPXFilter optionally references the Gemalto JPEG2000 decoder, which we
+# never bundle (PDFs with JPX images fall back gracefully).
+-dontwarn com.gemalto.jp2.**

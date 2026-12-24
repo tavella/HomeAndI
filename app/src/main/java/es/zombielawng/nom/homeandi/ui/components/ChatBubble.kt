@@ -41,9 +41,10 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import es.zombielawng.nom.homeandi.data.AttachmentCodec
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
+import androidx.compose.material.icons.rounded.Description
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -52,7 +53,7 @@ import java.util.Locale
 @Composable
 fun ChatBubble(
     message: ChatMessageEntity,
-    onAttachmentClick: (String) -> Unit = {},
+    onAttachmentClick: (AttachmentRecord) -> Unit = {},
     /** Phase 2.8: re-run the turn this assistant message answered. */
     onRegenerate: () -> Unit = {},
     /** Live reasoning text (from `reasoning_content` deltas); ephemeral, not persisted. */
@@ -83,7 +84,7 @@ fun ChatBubble(
     }
 
     val formattedTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
-    val attachments = parseAttachments(message.attachmentPathsJson)
+    val attachments = AttachmentCodec.decode(message.attachmentPathsJson)
 
     var showMenu by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -136,16 +137,49 @@ fun ChatBubble(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(bottom = 8.dp)
                             ) {
-                                items(attachments) { path ->
-                                    AsyncImage(
-                                        model = path,
-                                        contentDescription = "Attachment Thumbnail",
-                                        modifier = Modifier
-                                            .size(100.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable { onAttachmentClick(path) },
-                                        contentScale = ContentScale.Crop
-                                    )
+                                items(attachments) { record ->
+                                    if (record.isImage) {
+                                        AsyncImage(
+                                            model = record.path,
+                                            contentDescription = "Attachment Thumbnail",
+                                            modifier = Modifier
+                                                .size(100.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onAttachmentClick(record) },
+                                            contentScale = ContentScale.Crop
+                                        )
+                                    } else {
+                                        // Document attachment chip (Phase 3.3)
+                                        Surface(
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .widthIn(max = 180.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onAttachmentClick(record) },
+                                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(horizontal = 10.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Description,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(
+                                                    text = record.fileName,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 2,
+                                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -220,10 +254,11 @@ fun ChatBubble(
                         )
                     }
                     if (attachments.isNotEmpty()) {
+                        val fileRecords = attachments.filter { it.path.isNotBlank() }
                         DropdownMenuItem(
                             text = { Text("Copy Attachment URI(s)") },
                             onClick = {
-                                val pathsText = attachments.joinToString("\n")
+                                val pathsText = fileRecords.joinToString("\n") { it.path }
                                 clipboardManager.setText(AnnotatedString(pathsText))
                                 Toast.makeText(context, "Attachment links copied", Toast.LENGTH_SHORT).show()
                                 showMenu = false
@@ -234,8 +269,8 @@ fun ChatBubble(
                             onClick = {
                                 scope.launch {
                                     var allSaved = true
-                                    for (path in attachments) {
-                                        val success = FileDownloadHelper.saveAttachmentToDownloads(context, path)
+                                    for (record in fileRecords) {
+                                        val success = FileDownloadHelper.saveAttachmentToDownloads(context, record.path)
                                         if (!success) allSaved = false
                                     }
                                     if (allSaved) {
@@ -247,8 +282,8 @@ fun ChatBubble(
                                 showMenu = false
                             }
                         )
-                        val hasMedia = attachments.any { path ->
-                            val mime = FileDownloadHelper.getMimeType(path)
+                        val hasMedia = fileRecords.any { record ->
+                            val mime = FileDownloadHelper.getMimeType(record.path)
                             mime?.startsWith("image") == true || mime?.startsWith("video") == true
                         }
                         if (hasMedia) {
@@ -257,10 +292,10 @@ fun ChatBubble(
                                 onClick = {
                                     scope.launch {
                                         var allSaved = true
-                                        for (path in attachments) {
-                                            val mime = FileDownloadHelper.getMimeType(path)
+                                        for (record in fileRecords) {
+                                            val mime = FileDownloadHelper.getMimeType(record.path)
                                             if (mime?.startsWith("image") == true || mime?.startsWith("video") == true) {
-                                                val success = FileDownloadHelper.saveAttachmentToGallery(context, path)
+                                                val success = FileDownloadHelper.saveAttachmentToGallery(context, record.path)
                                                 if (!success) allSaved = false
                                             }
                                         }
@@ -438,15 +473,6 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
                 i++
             }
         }
-    }
-}
-
-private fun parseAttachments(json: String): List<String> {
-    return try {
-        val type = object : TypeToken<List<String>>() {}.type
-        Gson().fromJson(json, type) ?: emptyList()
-    } catch (e: Exception) {
-        emptyList()
     }
 }
 

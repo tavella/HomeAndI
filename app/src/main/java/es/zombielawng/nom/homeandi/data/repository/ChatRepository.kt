@@ -1,6 +1,8 @@
 package es.zombielawng.nom.homeandi.data.repository
 
 import android.content.Context
+import es.zombielawng.nom.homeandi.data.AttachmentCodec
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.ContextBudgeter
 import es.zombielawng.nom.homeandi.data.GenerationEvent
 import es.zombielawng.nom.homeandi.data.local.ChatMessageDao
@@ -9,6 +11,7 @@ import es.zombielawng.nom.homeandi.data.local.ChatSessionDao
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.*
+import es.zombielawng.nom.homeandi.util.DiagnosticDataProcessor
 import es.zombielawng.nom.homeandi.util.ImageUtils
 import es.zombielawng.nom.homeandi.util.NetworkResult
 import com.google.gson.Gson
@@ -92,11 +95,11 @@ open class ChatRepository(
     fun streamSendMessage(
         sessionId: String,
         userPrompt: String,
-        attachmentPaths: List<String> = emptyList(),
+        attachments: List<AttachmentRecord> = emptyList(),
         isWebSearchActive: Boolean = false
     ): Flow<GenerationEvent> = channelFlow {
         val userMsgId = UUID.randomUUID().toString()
-        val attachmentJson = gson.toJson(attachmentPaths)
+        val attachmentJson = AttachmentCodec.encode(attachments)
         val userMessage = ChatMessageEntity(
             id = userMsgId,
             sessionId = sessionId,
@@ -512,10 +515,11 @@ open class ChatRepository(
     private fun buildHistoryMessages(historyEntities: List<ChatMessageEntity>): List<ApiMessage> {
         val apiMessages = mutableListOf<ApiMessage>()
 
+        // iOS parity: only the newest user turn gets full document text; older
+        // turns keep a compressed/omitted attachment note to conserve context.
+        val currentTurnUserId = historyEntities.lastOrNull { it.role == "user" }?.id
+
         for (entity in historyEntities) {
-            val contentToSend = entity.content
-            val parts = parseAttachments(entity.attachmentPathsJson)
-            
             val toolCalls = if (!entity.toolCallsJson.isNullOrBlank()) {
                 try {
                     val type = object : TypeToken<List<ChatToolCall>>() {}.type
@@ -527,13 +531,23 @@ open class ChatRepository(
                 null
             }
 
-            if (parts.isNotEmpty() && entity.role == "user") {
+            val records = AttachmentCodec.decode(entity.attachmentPathsJson)
+
+            if (records.isNotEmpty() && entity.role == "user") {
+                val images = records.filter { it.isImage }
+                val documents = records.filter { !it.isImage }
+
+                var contentToSend = entity.content
+                if (documents.isNotEmpty()) {
+                    contentToSend = appendDocumentText(contentToSend, documents, isCurrentTurn = entity.id == currentTurnUserId)
+                }
+
                 val contentParts = mutableListOf<Any>()
                 if (contentToSend.isNotBlank()) {
                     contentParts.add(TextContentPart(text = contentToSend))
                 }
-                for (path in parts) {
-                    val dataUrl = ImageUtils.pathToBase64DataUrl(context, path)
+                for (record in images) {
+                    val dataUrl = ImageUtils.pathToBase64DataUrl(context, record.path)
                     contentParts.add(ImageUrlContentPart(imageUrl = ImageUrlDetail(url = dataUrl)))
                 }
                 apiMessages.add(
@@ -549,7 +563,7 @@ open class ChatRepository(
                 apiMessages.add(
                     ApiMessage(
                         role = entity.role,
-                        content = contentToSend,
+                        content = entity.content,
                         toolCallId = entity.toolCallId,
                         name = entity.name,
                         toolCalls = toolCalls
@@ -558,6 +572,39 @@ open class ChatRepository(
             }
         }
         return apiMessages
+    }
+
+    /**
+     * Appends document attachment text to a user prompt (Phase 3.3). The
+     * current turn carries the full (budget-compacted) text; historical turns
+     * only keep a short note or omission marker (iOS `formatMessage` parity).
+     */
+    private fun appendDocumentText(
+        prompt: String,
+        documents: List<AttachmentRecord>,
+        isCurrentTurn: Boolean
+    ): String {
+        var content = prompt
+        for (doc in documents) {
+            val text = doc.extractedText
+            if (text.isNullOrBlank()) continue
+
+            if (isCurrentTurn) {
+                // iOS: docBudget = min(4000, max(1000, maxTokenBudget / count));
+                // 4000 mirrors the iOS default token budget.
+                val docBudget = (4000 / documents.size).coerceIn(1000, 4000)
+                val processedDoc = DiagnosticDataProcessor.processContent(text, docBudget)
+                content += "\n\n[Attachment: ${doc.fileName}]\n$processedDoc"
+            } else {
+                if (text.length > 1000 || DiagnosticDataProcessor.isTabularOrCSV(text = text)) {
+                    content += "\n\n[Attachment: ${doc.fileName} (tabular data omitted from prior turn to conserve context window)]"
+                } else {
+                    val processedDoc = DiagnosticDataProcessor.processContent(text, 300)
+                    content += "\n\n[Attachment: ${doc.fileName}]\n$processedDoc"
+                }
+            }
+        }
+        return content
     }
 
     /**
@@ -756,15 +803,6 @@ open class ChatRepository(
         }
     }
 
-
-    private fun parseAttachments(json: String): List<String> {
-        return try {
-            val type = object : TypeToken<List<String>>() {}.type
-            gson.fromJson(json, type) ?: emptyList()
-        } catch (e: Exception) {
-            emptyList()
-        }
-    }
 
     companion object {
         /** How often the in-flight partial assistant text is persisted to Room (Phase 2.2). */

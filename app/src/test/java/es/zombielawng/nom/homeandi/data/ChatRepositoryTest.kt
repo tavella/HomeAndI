@@ -145,6 +145,127 @@ class ChatRepositoryTest {
         coVerify { chatMessageDao.insertMessage(match { it.role == "user" && it.content == "How are you?" }) }
     }
 
+    // ---------- streamSendMessage: document attachments (Phase 3.3) ----------
+
+    /** Extracts the text of a request `content` field (string or parts array). */
+    private fun userTextOf(message: com.google.gson.JsonObject): String {
+        val content = message.get("content")
+        return if (content.isJsonArray) {
+            content.asJsonArray[0].asJsonObject.get("text").asString
+        } else {
+            content.asString
+        }
+    }
+
+    @Test
+    fun `streamSendMessage injects current-turn document text into the request body`() = runTest {
+        val sessionId = "session-doc"
+        stubSession(sessionId)
+        val docRecord = AttachmentRecord(
+            path = "",
+            type = AttachmentRecord.TYPE_DOCUMENT,
+            fileName = "report.txt",
+            sizeBytes = 42,
+            extractedText = "Quarterly results were up 12 percent."
+        )
+        // Simulates the DAO state after the new user message has been inserted.
+        val newUserMsg = ChatMessageEntity(
+            id = "msg-doc-1",
+            sessionId = sessionId,
+            role = "user",
+            content = "Summarize the report",
+            attachmentPathsJson = AttachmentCodec.encode(listOf(docRecord))
+        )
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(newUserMsg)
+
+        server.enqueue(sseResponse(sseBody(contentChunk("Up 12%."))))
+
+        repository.streamSendMessage(
+            sessionId = sessionId,
+            userPrompt = "Summarize the report",
+            attachments = listOf(docRecord),
+            isWebSearchActive = false
+        ).collect { }
+
+        val recorded = server.takeRequest()
+        val body = requestBodyOf(recorded)
+        val messages = body.getAsJsonArray("messages")
+        val lastMessage = messages.last().asJsonObject
+        assertEquals("user", lastMessage.get("role").asString)
+
+        val userText = userTextOf(lastMessage)
+        // iOS parity: "[Attachment: fileName]" block appended to the prompt.
+        assertTrue(userText.contains("[Attachment: report.txt]"))
+        assertTrue(userText.contains("Quarterly results were up 12 percent."))
+
+        // The persisted user message keeps the structured attachment JSON.
+        coVerify {
+            chatMessageDao.insertMessage(match {
+                it.role == "user" && AttachmentCodec.decode(it.attachmentPathsJson).size == 1
+            })
+        }
+    }
+
+    @Test
+    fun `streamSendMessage omits tabular document text from historical turns`() = runTest {
+        val sessionId = "session-doc-history"
+        stubSession(sessionId)
+        val tabularDoc = buildString {
+            appendLine("time,temp,humidity")
+            repeat(60) { i -> appendLine("2024-01-01T00:${"%02d".format(i)},${20 + i % 5},45") }
+        }
+        val oldDoc = AttachmentRecord(
+            path = "",
+            type = AttachmentRecord.TYPE_DOCUMENT,
+            fileName = "old_readings.csv",
+            extractedText = tabularDoc
+        )
+        val oldUserMsg = ChatMessageEntity(
+            id = "old-user",
+            sessionId = sessionId,
+            role = "user",
+            content = "Analyze these readings",
+            attachmentPathsJson = AttachmentCodec.encode(listOf(oldDoc))
+        )
+        val oldAssistantMsg = ChatMessageEntity(
+            id = "old-assistant",
+            sessionId = sessionId,
+            role = "assistant",
+            content = "Temps hover around 20-24."
+        )
+        val newUserMsg = ChatMessageEntity(
+            id = "new-user",
+            sessionId = sessionId,
+            role = "user",
+            content = "Thanks!"
+        )
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns
+            listOf(oldUserMsg, oldAssistantMsg, newUserMsg)
+
+        server.enqueue(sseResponse(sseBody(contentChunk("You're welcome!"))))
+
+        repository.streamSendMessage(
+            sessionId = sessionId,
+            userPrompt = "Thanks!",
+            isWebSearchActive = false
+        ).collect { }
+
+        val recorded = server.takeRequest()
+        val body = requestBodyOf(recorded)
+        val messages = body.getAsJsonArray("messages")
+        // [system, old user turn, old assistant, new user turn]
+        assertEquals(4, messages.size())
+
+        val oldTurnText = userTextOf(messages[1].asJsonObject)
+        assertTrue(
+            oldTurnText.contains("[Attachment: old_readings.csv (tabular data omitted from prior turn to conserve context window)]")
+        )
+        assertFalse(oldTurnText.contains("time,temp,humidity"))
+
+        // The newest turn had no attachments, so its text is untouched.
+        assertEquals("Thanks!", userTextOf(messages.last().asJsonObject))
+    }
+
     @Test
     fun `streamSendMessage uses session-specific model and system prompt`() = runTest {
         val sessionId = "session-456"
