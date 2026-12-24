@@ -3,16 +3,26 @@ package es.zombielawng.nom.homeandi.data
 import android.content.Context
 import android.content.SharedPreferences
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
+import es.zombielawng.nom.homeandi.data.security.SecretStore
 import io.mockk.*
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+
+/** In-memory [SecretStore] standing in for the Keystore-backed implementation. */
+class FakeSecretStore : SecretStore {
+    val values = mutableMapOf<String, String>()
+    override fun put(account: String, value: String) { values[account] = value }
+    override fun get(account: String): String? = values[account]
+    override fun delete(account: String) { values.remove(account) }
+}
 
 class ServerPreferencesManagerTest {
 
     private val context: Context = mockk()
     private val sharedPreferences: SharedPreferences = mockk(relaxed = true)
     private val editor: SharedPreferences.Editor = mockk(relaxed = true)
+    private val secretStore: FakeSecretStore = FakeSecretStore()
 
     private lateinit var preferencesManager: ServerPreferencesManager
 
@@ -22,8 +32,9 @@ class ServerPreferencesManagerTest {
         every { sharedPreferences.edit() } returns editor
         every { editor.putString(any(), any()) } returns editor
         every { editor.putInt(any(), any()) } returns editor
+        every { editor.remove(any()) } returns editor
 
-        preferencesManager = ServerPreferencesManager(context)
+        preferencesManager = ServerPreferencesManager(context, secretStore)
     }
 
     @Test
@@ -54,12 +65,38 @@ class ServerPreferencesManagerTest {
     }
 
     @Test
-    fun `updateServerConfig trims and saves api key`() {
+    fun `legacy plaintext api key is migrated into the secret store and wiped`() {
+        val ctx: Context = mockk()
+        val sp: SharedPreferences = mockk(relaxed = true)
+        val ed: SharedPreferences.Editor = mockk(relaxed = true)
+        every { ctx.getSharedPreferences("home_and_i_prefs", Context.MODE_PRIVATE) } returns sp
+        every { sp.edit() } returns ed
+        every { ed.remove(any()) } returns ed
+        every { sp.getString("server_api_key", null) } returns "sk-legacy"
+
+        val store = FakeSecretStore()
+        ServerPreferencesManager(ctx, store)
+
+        assertEquals("sk-legacy", store.get(SecretStore.ACCOUNT_GLOBAL_API_KEY))
+        verify { ed.remove("server_api_key") }
+    }
+
+    @Test
+    fun `updateServerConfig stores api key in the secret store, not prefs`() {
         preferencesManager.updateServerConfig("127.0.0.1", 5001, "code-llama", "prompt", "  sk-abc123  ")
 
-        verify {
-            editor.putString("server_api_key", "sk-abc123")
-        }
+        assertEquals("sk-abc123", secretStore.get(SecretStore.ACCOUNT_GLOBAL_API_KEY))
+        verify { editor.putString("server_api_key", any()) wasNot Called }
+    }
+
+    @Test
+    fun `updateServerConfig with empty key deletes the stored secret`() {
+        preferencesManager.updateServerConfig("127.0.0.1", 5001, "code-llama", "prompt", "sk-abc123")
+        assertEquals("sk-abc123", secretStore.get(SecretStore.ACCOUNT_GLOBAL_API_KEY))
+
+        preferencesManager.updateServerConfig("127.0.0.1", 5001, "code-llama", "prompt", "")
+
+        assertNull(secretStore.get(SecretStore.ACCOUNT_GLOBAL_API_KEY))
     }
 
     @Test

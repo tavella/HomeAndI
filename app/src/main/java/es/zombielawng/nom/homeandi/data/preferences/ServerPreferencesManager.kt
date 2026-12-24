@@ -2,14 +2,41 @@ package es.zombielawng.nom.homeandi.data.preferences
 
 import android.content.Context
 import android.content.SharedPreferences
+import es.zombielawng.nom.homeandi.data.security.SecretManager
+import es.zombielawng.nom.homeandi.data.security.SecretStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-class ServerPreferencesManager(context: Context) {
+class ServerPreferencesManager(
+    context: Context,
+    private val secretStore: SecretStore = SecretManager(context)
+) {
 
     private val prefs: SharedPreferences =
         context.getSharedPreferences("home_and_i_prefs", Context.MODE_PRIVATE)
+
+    init {
+        migrateLegacyApiKey()
+    }
+
+    /**
+     * One-time migration (Phase 1.1): move the legacy plaintext API key from
+     * `home_and_i_prefs` into the Keystore-backed [secretStore] and wipe the
+     * plaintext. The plaintext is only removed after a successful read-back,
+     * so a broken Keystore keeps the key usable (see [getApiKeySync] fallback).
+     */
+    private fun migrateLegacyApiKey() {
+        val legacy = prefs.getString(KEY_API_KEY, null) ?: return
+        if (legacy.isEmpty()) {
+            prefs.edit().remove(KEY_API_KEY).apply()
+            return
+        }
+        secretStore.put(SecretStore.ACCOUNT_GLOBAL_API_KEY, legacy)
+        if (secretStore.get(SecretStore.ACCOUNT_GLOBAL_API_KEY) == legacy) {
+            prefs.edit().remove(KEY_API_KEY).apply()
+        }
+    }
 
     private val _hostFlow = MutableStateFlow(getHostSync())
     val hostFlow: Flow<String> = _hostFlow.asStateFlow()
@@ -63,7 +90,10 @@ class ServerPreferencesManager(context: Context) {
     }
 
     fun getApiKeySync(): String {
-        return prefs.getString(KEY_API_KEY, DEFAULT_API_KEY) ?: DEFAULT_API_KEY
+        secretStore.get(SecretStore.ACCOUNT_GLOBAL_API_KEY)?.let { return it }
+        // Fallback while a legacy-key migration is pending (e.g. Keystore error).
+        val legacy = prefs.getString(KEY_API_KEY, null)
+        return if (!legacy.isNullOrEmpty()) legacy else DEFAULT_API_KEY
     }
 
     fun getSystemPromptSync(modelName: String = getModelSync()): String {
@@ -87,21 +117,27 @@ class ServerPreferencesManager(context: Context) {
     fun updateServerConfig(host: String, port: Int, model: String, systemPrompt: String = getSystemPromptSync(model), apiKey: String = getApiKeySync()) {
         val cleanHost = host.trim().removePrefix("http://").removePrefix("https://")
         val cleanModel = model.trim()
+        val cleanKey = apiKey.trim()
         val keyForModel = getSystemPromptKey(cleanModel)
+        if (cleanKey.isEmpty()) {
+            secretStore.delete(SecretStore.ACCOUNT_GLOBAL_API_KEY)
+        } else {
+            secretStore.put(SecretStore.ACCOUNT_GLOBAL_API_KEY, cleanKey)
+        }
         prefs.edit()
             .putString(KEY_HOST, cleanHost)
             .putInt(KEY_PORT, port)
             .putString(KEY_MODEL, cleanModel)
             .putString(keyForModel, systemPrompt)
             .putString(KEY_SYSTEM_PROMPT, systemPrompt)
-            .putString(KEY_API_KEY, apiKey.trim())
+            .remove(KEY_API_KEY)
             .apply()
 
         _hostFlow.value = cleanHost
         _portFlow.value = port
         _modelFlow.value = cleanModel
         _systemPromptFlow.value = systemPrompt
-        _apiKeyFlow.value = apiKey.trim()
+        _apiKeyFlow.value = cleanKey
     }
 
     fun updateLastSessionId(sessionId: String?) {
