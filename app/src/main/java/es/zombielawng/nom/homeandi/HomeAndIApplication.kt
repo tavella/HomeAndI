@@ -117,6 +117,14 @@ class HomeAndIApplication : Application() {
         // URL-rewriting OkHttp client; dynamic base URL like Retrofit's)
         sseChatService = SseChatService(okHttpClient)
 
+        // 5b. Phase 8: MCP client manager + secret store (before repository so
+        // the MCP tools can be injected into the tool loop).
+        secretStore = es.zombielawng.nom.homeandi.data.security.SecretManager(this)
+        mcpClientManager = es.zombielawng.nom.homeandi.data.mcp.McpClientManager(
+            mcpServerDao = database.mcpServerDao(),
+            secretStore = secretStore
+        )
+
         // 6. Initialize Repository
         repository = ChatRepository(
             chatSessionDao = database.chatSessionDao(),
@@ -125,20 +133,15 @@ class HomeAndIApplication : Application() {
             preferencesManager = preferencesManager,
             sseChatService = sseChatService,
             presetsRepository = presetsRepository,
-            context = this
+            context = this,
+            mcpClientManager = mcpClientManager,
+            mcpServerDao = database.mcpServerDao()
         )
 
         // 6b. Phase 5.4: seed the five built-in personas once (idempotent).
         CoroutineScope(Dispatchers.IO).launch {
             presetsRepository.seedBuiltinsIfEmpty()
         }
-
-        // 6c. Phase 8: MCP client manager + secret store.
-        secretStore = es.zombielawng.nom.homeandi.data.security.SecretManager(this)
-        mcpClientManager = es.zombielawng.nom.homeandi.data.mcp.McpClientManager(
-            mcpServerDao = database.mcpServerDao(),
-            secretStore = secretStore
-        )
 
         // 7. Phase 4.4: purge trash older than 30 days (iOS purgeExpiredTrashedChats
         //    parity) at launch + daily via WorkManager.

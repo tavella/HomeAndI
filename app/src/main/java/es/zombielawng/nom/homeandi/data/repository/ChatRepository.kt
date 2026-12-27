@@ -42,7 +42,11 @@ open class ChatRepository(
     private val presetsRepository: PresetsRepository,
     private val context: Context? = null,
     /** Phase 7.1: live web grounding (DuckDuckGo + weather ladders). */
-    private val webGroundingService: WebGroundingService = WebGroundingService()
+    private val webGroundingService: WebGroundingService = WebGroundingService(),
+    /** Phase 8.6: MCP tool server manager (null when no servers configured). */
+    private val mcpClientManager: es.zombielawng.nom.homeandi.data.mcp.McpClientManager? = null,
+    /** Phase 8.6: MCP server DAO for fetching enabled snapshots. */
+    private val mcpServerDao: es.zombielawng.nom.homeandi.data.local.McpServerDao? = null
 ) {
     private val gson = Gson()
     private var isOmlxBackend: Boolean = false
@@ -339,6 +343,21 @@ open class ChatRepository(
         // message (iOS `searchGroundingJson` parity).
         var searchGroundingJson: String? = null
 
+        // Phase 8.6: fetch enabled MCP server snapshots + prepare tool schemas.
+        val mcpSnapshots = mcpServerDao?.getAll()?.map {
+            es.zombielawng.nom.homeandi.data.mcp.McpServerSnapshot.from(it)
+        } ?: emptyList()
+        val enabledMcpServers = mcpSnapshots.filter { it.isEnabled }
+        val mcpToolSchemas = if (enabledMcpServers.isNotEmpty() && mcpClientManager != null) {
+            try {
+                mcpClientManager.prepareOpenAITools(enabledMcpServers)
+            } catch (e: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
         while (loopCount < maxLoops) {
             loopCount++
             val historyEntities = chatMessageDao.getMessagesForSessionSync(sessionId)
@@ -353,6 +372,13 @@ open class ChatRepository(
                 maxContextOverride = modelSettings?.maxContextWindow
             )
 
+            // Phase 8.6: merge web_search + MCP tool schemas into the tools list.
+            val toolsList = com.google.gson.JsonArray()
+            if (isSearchAllowed) {
+                toolsList.add(gson.toJsonTree(webSearchTool))
+            }
+            mcpToolSchemas.forEach { toolsList.add(it) }
+
             val request = ChatCompletionRequest(
                 model = model,
                 messages = apiMessages,
@@ -363,7 +389,7 @@ open class ChatRepository(
                 minP = modelSettings?.minP,
                 repetitionPenalty = modelSettings?.repetitionPenalty,
                 presencePenalty = modelSettings?.presencePenalty,
-                tools = if (isSearchAllowed) listOf(webSearchTool) else null
+                tools = if (toolsList.size() > 0) toolsList else null
             )
 
             val outcome = collectStreamedTurn(sessionId, request) { send(it) }
@@ -386,13 +412,13 @@ open class ChatRepository(
                 // Process each tool call
                 for (toolCall in outcome.toolCalls) {
                     val lowerName = toolCall.function.name.lowercase()
-                    // iOS parity: match the canonical `web_search` name, plus
-                    // search/web/weather-named variants when no MCP servers are
-                    // configured (Android has none yet — Phase 8).
-                    val isWebSearch = lowerName == "web_search" ||
-                        (lowerName.contains("search") || lowerName.contains("web") || lowerName.contains("weather"))
+                    // Phase 8.6: iOS parity — variant web-search name matching
+                    // only when no MCP servers are configured.
+                    val isLegacyWebSearch = lowerName == "web_search" ||
+                        (enabledMcpServers.isEmpty() &&
+                            (lowerName.contains("search") || lowerName.contains("web") || lowerName.contains("weather")))
 
-                    if (isWebSearch) {
+                    if (isLegacyWebSearch) {
                         send(GenerationEvent.ToolCallStarted(sessionId, "web_search"))
 
                         // Phase 7.3: show the live "searching the web" status.
@@ -439,6 +465,48 @@ open class ChatRepository(
                             )
                         )
                         send(GenerationEvent.WebSearchFinished(sessionId))
+                    } else if (mcpClientManager != null && enabledMcpServers.isNotEmpty()) {
+                        // Phase 8.6: MCP tool call.
+                        send(GenerationEvent.ToolCallStarted(sessionId, toolCall.function.name))
+
+                        val result = mcpClientManager.executeToolCall(
+                            exposedName = toolCall.function.name,
+                            argumentsJSON = toolCall.function.arguments,
+                            enabledServers = enabledMcpServers
+                        )
+
+                        // Persist the tool result with MCP metadata.
+                        val metadata = es.zombielawng.nom.homeandi.data.mcp.McpToolCallMetadata(
+                            mcpTool = true,
+                            serverName = result.serverName,
+                            rawToolName = result.rawToolName,
+                            exposedToolName = result.exposedToolName,
+                            arguments = toolCall.function.arguments,
+                            isError = result.isError,
+                            durationMs = result.durationMs
+                        )
+
+                        chatMessageDao.insertMessage(
+                            ChatMessageEntity(
+                                id = UUID.randomUUID().toString(),
+                                sessionId = sessionId,
+                                role = "tool",
+                                content = result.output,
+                                timestamp = System.currentTimeMillis(),
+                                status = "SENT",
+                                toolCallId = toolCall.id,
+                                name = toolCall.function.name,
+                                groundingMetadataJson = gson.toJson(metadata)
+                            )
+                        )
+
+                        send(
+                            GenerationEvent.ToolCallEnded(
+                                sessionId,
+                                toolCall.function.name,
+                                success = !result.isError
+                            )
+                        )
                     }
                 }
                 // Loop: re-stream with tool results now in history.

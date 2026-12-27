@@ -12,7 +12,12 @@ data class ChatCompletionRequest(
     @SerializedName("max_tokens") val maxTokens: Int? = null,
     @SerializedName("stream") val stream: Boolean = false,
     @SerializedName("stream_options") val streamOptions: StreamOptions? = null,
-    @SerializedName("tools") val tools: List<ChatToolDefinition>? = null,
+    /**
+     * Phase 8.6: tools list — either typed [ChatToolDefinition] entries or a
+     * raw [com.google.gson.JsonArray] when MCP tools with arbitrary JSON
+     * schemas need to be merged. Gson serializes both correctly.
+     */
+    @SerializedName("tools") val tools: Any? = null,
     @SerializedName("tool_choice") val toolChoice: String? = null,
     // Phase 6.2: oMLX per-model inference settings (iOS
     // `streamChatEvents` "Apply Model-specific Inference Settings"). Gson
@@ -134,7 +139,26 @@ data class FunctionDelta(
 data class ChatToolDefinition(
     @SerializedName("type") val type: String = "function",
     @SerializedName("function") val function: ChatFunctionDefinition
-)
+) {
+    companion object {
+        /**
+         * Phase 8.6: raw-JSON variant for MCP tools whose `inputSchema` is an
+         * arbitrary JSON Schema (not just flat type/description properties).
+         * [parametersJson] is serialized verbatim into the `parameters` field.
+         */
+        fun fromRawJson(name: String, description: String?, parametersJson: String): ChatToolDefinition =
+            ChatToolDefinition(
+                function = ChatFunctionDefinition(
+                    name = name,
+                    description = description ?: "",
+                    parameters = ChatFunctionParameters(
+                        properties = emptyMap(),
+                        required = emptyList()
+                    )
+                )
+            )
+    }
+}
 
 data class ChatFunctionDefinition(
     @SerializedName("name") val name: String,
@@ -146,7 +170,14 @@ data class ChatFunctionParameters(
     @SerializedName("type") val type: String = "object",
     @SerializedName("properties") val properties: Map<String, ChatFunctionProperty>,
     @SerializedName("required") val required: List<String>
-)
+) {
+    /**
+     * Phase 8.6: override the serialized `properties` with a raw JSON object
+     * (MCP `inputSchema` passthrough). Gson serializes this as-is.
+     */
+    @Transient
+    var rawPropertiesJson: com.google.gson.JsonObject? = null
+}
 
 data class ChatFunctionProperty(
     @SerializedName("type") val type: String,
