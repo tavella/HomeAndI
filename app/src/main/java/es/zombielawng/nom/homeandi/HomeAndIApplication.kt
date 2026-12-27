@@ -44,6 +44,19 @@ class HomeAndIApplication : Application() {
     lateinit var presetsRepository: PresetsRepository
         private set
 
+    /** Phase 8: MCP client manager for tool server connections. */
+    lateinit var mcpClientManager: es.zombielawng.nom.homeandi.data.mcp.McpClientManager
+        private set
+
+    /** Phase 8: Keystore-backed secret storage (API keys, MCP bearer tokens). */
+    lateinit var secretStore: es.zombielawng.nom.homeandi.data.security.SecretStore
+        private set
+
+    /** Phase 8.5: MCP servers settings ViewModel factory. */
+    val mcpServersViewModel by lazy {
+        es.zombielawng.nom.homeandi.ui.settings.McpServersViewModel.factory(this)
+    }
+
     override fun onCreate() {
         super.onCreate()
 
@@ -119,6 +132,13 @@ class HomeAndIApplication : Application() {
         CoroutineScope(Dispatchers.IO).launch {
             presetsRepository.seedBuiltinsIfEmpty()
         }
+
+        // 6c. Phase 8: MCP client manager + secret store.
+        secretStore = es.zombielawng.nom.homeandi.data.security.SecretManager(this)
+        mcpClientManager = es.zombielawng.nom.homeandi.data.mcp.McpClientManager(
+            mcpServerDao = database.mcpServerDao(),
+            secretStore = secretStore
+        )
 
         // 7. Phase 4.4: purge trash older than 30 days (iOS purgeExpiredTrashedChats
         //    parity) at launch + daily via WorkManager.

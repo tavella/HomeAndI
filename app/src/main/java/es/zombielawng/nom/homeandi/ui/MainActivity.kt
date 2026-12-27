@@ -89,12 +89,24 @@ class MainActivity : ComponentActivity() {
                             SettingsScreen(
                                 viewModel = settingsViewModel,
                                 onBack = { currentScreen = Screen.Chat },
-                                onOpenDeletedChats = { currentScreen = Screen.DeletedChats }
+                                onOpenDeletedChats = { currentScreen = Screen.DeletedChats },
+                                onOpenMcpServers = { currentScreen = Screen.McpServers }
                             )
                         }
                         Screen.DeletedChats -> {
                             DeletedChatsScreen(
                                 viewModel = trashViewModel,
+                                onBack = { currentScreen = Screen.Settings }
+                            )
+                        }
+                        Screen.McpServers -> {
+                            val app = application as HomeAndIApplication
+                            val mcpServersViewModel: es.zombielawng.nom.homeandi.ui.settings.McpServersViewModel =
+                                androidx.lifecycle.viewmodel.compose.viewModel {
+                                    es.zombielawng.nom.homeandi.ui.settings.McpServersViewModel.create(app)
+                                }
+                            es.zombielawng.nom.homeandi.ui.settings.McpServersScreen(
+                                viewModel = mcpServersViewModel,
                                 onBack = { currentScreen = Screen.Settings }
                             )
                         }
@@ -109,5 +121,6 @@ private enum class Screen {
     Chat,
     InitialSetup,
     Settings,
-    DeletedChats
+    DeletedChats,
+    McpServers
 }

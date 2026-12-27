@@ -26,6 +26,8 @@ fun SettingsScreen(
     viewModel: SettingsViewModel,
     onBack: () -> Unit,
     onOpenDeletedChats: () -> Unit = {},
+    /** Phase 8.5: navigate to MCP servers settings. */
+    onOpenMcpServers: () -> Unit = {},
     /** Phase 5.5: real first-run setup gate (iOS "Setup Connection" mode). */
     isInitialSetup: Boolean = false,
     onSetupComplete: () -> Unit = {}
@@ -251,6 +253,37 @@ fun SettingsScreen(
                             Text(text = "Deleted Chats", style = MaterialTheme.typography.bodyLarge)
                             Text(
                                 text = "Recover chats deleted in the last 30 days",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.outline
+                        )
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                    // Phase 8.5: MCP servers settings entry point.
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenMcpServers() }
+                            .padding(vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SettingsRemote,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = "MCP Servers", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = "Connect remote & local Streamable HTTP MCP tool servers",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.outline
                             )
