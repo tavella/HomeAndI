@@ -288,6 +288,20 @@ fun ChatBubble(
                             showMenu = false
                         }
                     )
+                    // Phase 9.2: Share message via Android Sharesheet
+                    DropdownMenuItem(
+                        text = { Text("Share") },
+                        onClick = {
+                            showMenu = false
+                            val sendIntent = android.content.Intent().apply {
+                                action = android.content.Intent.ACTION_SEND
+                                putExtra(android.content.Intent.EXTRA_TEXT, message.content)
+                                type = "text/plain"
+                            }
+                            val shareIntent = android.content.Intent.createChooser(sendIntent, "Share message")
+                            context.startActivity(shareIntent)
+                        }
+                    )
                     if (!isUser) {
                         DropdownMenuItem(
                             text = { Text("Regenerate Response") },
