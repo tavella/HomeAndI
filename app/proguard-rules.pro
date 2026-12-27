@@ -50,8 +50,11 @@
 
 # --- PdfBox-Android (Phase 3.3) ---
 # Text extraction only; font rendering paths are never reached on Android.
--dontwarn org.apache.pdfbox.**
--dontwarn org.apache.fontbox.**
+# (The artifact repackages upstream packages under com.tom_roush.*; the AAR
+# ships consumer rules keeping SecurityHandler subclasses and the
+# documentinterchange package, which R8 applies automatically.)
+-dontwarn com.tom_roush.pdfbox.**
+-dontwarn com.tom_roush.fontbox.**
 -dontwarn org.bouncycastle.**
 # JPXFilter optionally references the Gemalto JPEG2000 decoder, which we
 # never bundle (PDFs with JPX images fall back gracefully).

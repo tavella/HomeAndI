@@ -26,6 +26,19 @@ object DocumentTextExtractor {
     const val MAX_SIZE_BYTES = 50L * 1024 * 1024
     const val BINARY_FALLBACK = "[Binary file context omitted]"
 
+    /**
+     * PdfBox-Android ships its font/glyph resources inside the APK's assets
+     * tree, but its classes look them up on the classpath first. The library
+     * provides [PDFBoxResourceLoader.init] to bridge asset loading; without
+     * it, e.g. GlyphList's static initializer fails with an
+     * ExceptionInInitializerError on the first PDFTextStripper use.
+     */
+    fun initAndroidResources(context: Context) {
+        runCatching {
+            com.tom_roush.pdfbox.android.PDFBoxResourceLoader.init(context.applicationContext)
+        }
+    }
+
     private val TEXT_EXTENSIONS = setOf(
         "txt", "md", "markdown", "json", "csv", "tsv", "log", "xml", "yaml", "yml",
         "html", "htm", "css", "js", "ts", "py", "java", "kt", "kts", "sh", "bat",
@@ -44,6 +57,8 @@ object DocumentTextExtractor {
             if (sizeBytes > MAX_SIZE_BYTES) {
                 return Result.failure(IllegalArgumentException("Document file size exceeds the 50 MB limit."))
             }
+
+            initAndroidResources(context)
 
             val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
             val bytes = readBytesCapped(context, uri)
@@ -101,7 +116,10 @@ object DocumentTextExtractor {
                 .use { document ->
                     com.tom_roush.pdfbox.text.PDFTextStripper().getText(document)
                 }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
+            // Throwable, not Exception: pdfbox class initialization can raise
+            // ExceptionInInitializerError/NoClassDefFoundError; an unparseable
+            // PDF must degrade to the binary placeholder, never crash the app.
             BINARY_FALLBACK
         }
     }

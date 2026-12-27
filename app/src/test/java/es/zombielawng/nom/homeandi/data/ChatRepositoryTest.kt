@@ -267,6 +267,58 @@ class ChatRepositoryTest {
     }
 
     @Test
+    fun `streamSendMessage degrades an unreadable image to a note instead of sending a raw path`() = runTest {
+        val sessionId = "session-img-broken"
+        stubSession(sessionId)
+        // A bare file path that does not exist simulates a revoked/lost grant:
+        // ImageUtils.pathToBase64DataUrl cannot read it and must return null.
+        val brokenImage = AttachmentRecord(
+            path = "/data/data/es.zombielawng.nom.homeandi/files/attachments/does_not_exist.jpg",
+            type = AttachmentRecord.TYPE_IMAGE,
+            fileName = "does_not_exist.jpg",
+            sizeBytes = 0
+        )
+        val newUserMsg = ChatMessageEntity(
+            id = "msg-img-1",
+            sessionId = sessionId,
+            role = "user",
+            content = "What is this photo?",
+            attachmentPathsJson = AttachmentCodec.encode(listOf(brokenImage))
+        )
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(newUserMsg)
+
+        server.enqueue(sseResponse(sseBody(contentChunk("Sure."))))
+
+        repository.streamSendMessage(
+            sessionId = sessionId,
+            userPrompt = "What is this photo?",
+            attachments = listOf(brokenImage),
+            isWebSearchActive = false
+        ).collect { }
+
+        val recorded = server.takeRequest()
+        val bodyString = recorded.body.readUtf8()
+        val body = JsonParser.parseString(bodyString).asJsonObject
+        val messages = body.getAsJsonArray("messages")
+        val lastMessage = messages.last().asJsonObject
+        assertEquals("user", lastMessage.get("role").asString)
+
+        // The unreadable image must NOT be emitted as an image_url part.
+        val content = lastMessage.get("content")
+        assertTrue(content.isJsonArray)
+        val parts = content.asJsonArray
+        assertFalse(parts.any { it.asJsonObject.get("type").asString == "image_url" })
+
+        // A human-readable note replaces it, matching the document-omission style.
+        val allText = parts.joinToString(" ") { it.asJsonObject.get("text").asString }
+        assertTrue(allText.contains("[Attachment: does_not_exist.jpg (image data no longer available)]"))
+
+        // The raw path must never leak onto the wire (that is what triggered HTTP 400).
+        assertFalse(bodyString.contains("does_not_exist.jpg\","))
+        assertFalse(bodyString.contains("\"url\":\"/data/"))
+    }
+
+    @Test
     fun `streamSendMessage uses session-specific model and system prompt`() = runTest {
         val sessionId = "session-456"
         val sessionModel = "custom-llm-model"

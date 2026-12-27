@@ -223,6 +223,7 @@ private fun ZoomableImageView(path: String) {
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
                 .padding(bottom = 24.dp),
             shape = RoundedCornerShape(24.dp),
             color = Color.Black.copy(alpha = 0.6f)

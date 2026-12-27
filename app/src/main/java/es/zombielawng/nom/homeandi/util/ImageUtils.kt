@@ -7,11 +7,14 @@ import android.graphics.Canvas
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Base64
 import android.util.Log
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
+import java.util.UUID
 
 /**
  * Image attachment pipeline (Phase 3.1), ported from iOS
@@ -33,11 +36,16 @@ object ImageUtils {
      * formatted for OpenAI Multimodal Vision APIs (e.g. "data:image/jpeg;base64,...").
      * Images are downsampled/compressed first (iOS parity); if decoding fails
      * the raw bytes are passed through unchanged.
+     *
+     * Returns null when the source cannot be read at all (e.g. a photo-picker
+     * grant revoked by a reinstall). Callers must never fall back to sending
+     * the raw path: the server rejects non-data-URI images with HTTP 400, which
+     * would fail the turn and poison every future send in the session.
      */
-    fun pathToBase64DataUrl(context: Context?, pathOrUriString: String): String {
+    fun pathToBase64DataUrl(context: Context?, pathOrUriString: String): String? {
         return try {
             val bytes = readBytes(context, pathOrUriString)?.use { it.readBytes() }
-                ?: return pathOrUriString
+                ?: return null
 
             val processed = processImageBytes(context, pathOrUriString, bytes)
             val (outBytes, mime) = if (processed != null) {
@@ -56,9 +64,68 @@ object ImageUtils {
             val encoded = Base64.encodeToString(outBytes, Base64.NO_WRAP)
             "data:$mime;base64,$encoded"
         } catch (e: Exception) {
-            pathOrUriString
+            Log.w(TAG, "Could not read image for base64 encoding: $pathOrUriString", e)
+            null
         }
     }
+
+    /**
+     * Phase 3 durability fix: copies a picked photo into app-private storage
+     * (`filesDir/attachments/<uuid>.<ext>`) and builds an [AttachmentRecord]
+     * pointing at the copy. Photo-picker content URIs only carry a temporary
+     * read grant; once it is lost (reinstall, backup restore) neither Coil
+     * thumbnails nor the wire pipeline can read them any more. iOS stores
+     * picked images as local files, so this matches its durability model.
+     *
+     * Returns null when the source cannot be read or the copy fails.
+     */
+    fun persistPickedImage(context: Context, uri: Uri): AttachmentRecord? {
+        return try {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return null
+            if (bytes.isEmpty()) return null
+
+            val dir = File(context.filesDir, "attachments").apply { mkdirs() }
+            val ext = extensionFor(context, uri)
+            val file = File(dir, "${UUID.randomUUID()}.$ext")
+            file.writeBytes(bytes)
+
+            AttachmentRecord(
+                path = file.absolutePath,
+                type = AttachmentRecord.TYPE_IMAGE,
+                fileName = displayNameFor(context, uri) ?: file.name,
+                sizeBytes = file.length()
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to persist picked image", e)
+            null
+        }
+    }
+
+    private fun extensionFor(context: Context, uri: Uri): String {
+        val mimeExt = when (runCatching { context.contentResolver.getType(uri) }.getOrNull()) {
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/heif", "image/heic" -> "heic"
+            else -> null
+        }
+        if (mimeExt != null) return mimeExt
+        return uri.lastPathSegment?.substringAfterLast('.', "")
+            ?.takeIf { it.isNotBlank() && it.length <= 5 }
+            ?: "jpg"
+    }
+
+    private fun displayNameFor(context: Context, uri: Uri): String? = runCatching {
+        context.contentResolver
+            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+                } else null
+            }
+    }.getOrNull()
 
     /**
      * Downsamples to <= [MAX_DIMENSION] px longest edge and compresses to JPEG
@@ -188,6 +255,10 @@ object ImageUtils {
     private fun readBytes(context: Context?, pathOrUriString: String): InputStream? = when {
         pathOrUriString.startsWith("content://") && context != null ->
             context.contentResolver.openInputStream(Uri.parse(pathOrUriString))
+        pathOrUriString.startsWith("file://") -> {
+            val file = File(Uri.parse(pathOrUriString).path ?: pathOrUriString)
+            if (file.exists()) FileInputStream(file) else null
+        }
         else -> {
             val file = File(pathOrUriString)
             if (file.exists()) FileInputStream(file) else null

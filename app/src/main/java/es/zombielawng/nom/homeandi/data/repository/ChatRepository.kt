@@ -548,7 +548,17 @@ open class ChatRepository(
                 }
                 for (record in images) {
                     val dataUrl = ImageUtils.pathToBase64DataUrl(context, record.path)
-                    contentParts.add(ImageUrlContentPart(imageUrl = ImageUrlDetail(url = dataUrl)))
+                    if (dataUrl != null) {
+                        contentParts.add(ImageUrlContentPart(imageUrl = ImageUrlDetail(url = dataUrl)))
+                    } else {
+                        // Phase 3 fix: an unreadable image (e.g. a photo-picker grant
+                        // revoked by a reinstall) must never go on the wire as a raw
+                        // path — the server rejects it with HTTP 400 and would fail
+                        // every future send in the session. Degrade to a text note.
+                        contentParts.add(
+                            TextContentPart(text = "[Attachment: ${record.fileName} (image data no longer available)]")
+                        )
+                    }
                 }
                 apiMessages.add(
                     ApiMessage(

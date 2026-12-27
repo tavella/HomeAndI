@@ -14,12 +14,17 @@ import com.google.gson.JsonParser
  */
 data class AttachmentRecord(
     /** File path or content:// URI. Empty for pasted-text attachments. */
+    @com.google.gson.annotations.SerializedName("path")
     val path: String,
     /** "image" or "document". */
+    @com.google.gson.annotations.SerializedName("type")
     val type: String,
+    @com.google.gson.annotations.SerializedName("fileName")
     val fileName: String,
+    @com.google.gson.annotations.SerializedName("sizeBytes")
     val sizeBytes: Long = 0,
     /** Extracted/plain text for document attachments; null for images. */
+    @com.google.gson.annotations.SerializedName("extractedText")
     val extractedText: String? = null
 ) {
     val isImage: Boolean get() = type == "image"

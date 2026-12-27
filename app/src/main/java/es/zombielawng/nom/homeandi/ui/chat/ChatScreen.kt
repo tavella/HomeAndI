@@ -40,9 +40,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
-import android.content.Context
 import android.content.pm.PackageManager
-import android.provider.OpenableColumns
 import android.Manifest
 import android.os.Build
 import android.net.Uri
@@ -55,6 +53,7 @@ import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.remote.ModelData
 import es.zombielawng.nom.homeandi.util.DiagnosticDataProcessor
 import es.zombielawng.nom.homeandi.util.DocumentTextExtractor
+import es.zombielawng.nom.homeandi.util.ImageUtils
 import android.widget.Toast
 import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.Dispatchers
@@ -88,7 +87,22 @@ fun ChatScreen(
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
         onResult = { uri ->
-            uri?.let { viewModel.addAttachment(buildImageRecord(context, it)) }
+            uri?.let { picked ->
+                scope.launch {
+                    // Phase 3 fix: copy the photo into app-private storage off the
+                    // main thread. Picker URIs only carry a temporary read grant;
+                    // once it is lost (reinstall, restore) neither thumbnails nor
+                    // the wire pipeline can read them any more.
+                    val record = withContext(Dispatchers.IO) {
+                        ImageUtils.persistPickedImage(context, picked)
+                    }
+                    if (record != null) {
+                        viewModel.addAttachment(record)
+                    } else {
+                        viewModel.reportAttachmentError("Could not read the selected photo.")
+                    }
+                }
+            }
         }
     )
 
@@ -869,7 +883,16 @@ fun ChatScreen(
     }
 
     // Attachment Viewer Overlay
-    state.viewingAttachment?.let { record ->
+    val viewingRecord = state.viewingAttachment
+    // The viewer is its own Dialog window; without this the chat composer's
+    // IME stays visible on top and covers the viewer's zoom HUD.
+    LaunchedEffect(viewingRecord) {
+        if (viewingRecord != null) {
+            keyboardController?.hide()
+            focusManager.clearFocus()
+        }
+    }
+    viewingRecord?.let { record ->
         AttachmentViewer(
             record = record,
             onDismiss = { viewModel.closeAttachment() }
@@ -1082,37 +1105,5 @@ private fun getCleanModelName(modelId: String?): String {
     }
     
     return parts[0].replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
-}
-
-/**
- * Builds an [AttachmentRecord] for a picked photo: best-effort display name and
- * size from SAF metadata, falling back to the URI's last path segment.
- */
-private fun buildImageRecord(context: Context, uri: Uri): AttachmentRecord {
-    var name = uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-        ?: "photo_${UUID.randomUUID()}.jpg"
-    var sizeBytes = 0L
-    runCatching {
-        context.contentResolver
-            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (nameIndex >= 0) {
-                        cursor.getString(nameIndex)?.takeIf { it.isNotBlank() }?.let { name = it }
-                    }
-                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
-                        sizeBytes = cursor.getLong(sizeIndex)
-                    }
-                }
-            }
-    }
-    return AttachmentRecord(
-        path = uri.toString(),
-        type = AttachmentRecord.TYPE_IMAGE,
-        fileName = name,
-        sizeBytes = sizeBytes
-    )
 }
 
