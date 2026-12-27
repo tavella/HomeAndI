@@ -124,8 +124,24 @@ class ChatViewModel(
                             it.copy(isSearchingWeb = false, webSearchStatus = null)
                         }
                     }
-                    is GenerationEvent.ToolCallStarted,
-                    is GenerationEvent.ToolCallEnded -> Unit // not surfaced in the transcript yet
+                    is GenerationEvent.ToolCallStarted -> {
+                        // Phase 8.7: show active tool call pill (iOS parity).
+                        _uiState.update {
+                            it.copy(
+                                activeToolCallStatus = ActiveToolCallStatus(
+                                    sessionId = event.sessionId,
+                                    toolName = event.toolName,
+                                    isActive = true
+                                )
+                            )
+                        }
+                    }
+                    is GenerationEvent.ToolCallEnded -> {
+                        // Phase 8.7: clear the active tool call pill.
+                        _uiState.update {
+                            it.copy(activeToolCallStatus = null)
+                        }
+                    }
                 }
             }
         }
@@ -238,10 +254,11 @@ class ChatViewModel(
         messageSubscriptionJob = viewModelScope.launch {
             repository.getMessagesForSession(sessionId).collect { messageList ->
                 val filteredList = messageList.filter { msg ->
-                    msg.role.lowercase() != "tool" &&
-                        msg.toolCallsJson.isNullOrBlank() &&
-                        // Hide in-flight partial rows (status STREAMING) while
-                        // the live streaming bubble renders them instead.
+                    // Phase 8.7: keep role=tool rows for the pill UI; hide
+                    // toolCallsJson rows (iOS renders empty assistant w/ toolCallsJson
+                    // as EmptyView). Hide in-flight partial rows (status STREAMING)
+                    // while the live streaming bubble renders them instead.
+                    msg.toolCallsJson.isNullOrBlank() &&
                         msg.status != "STREAMING"
                 }
                 _uiState.update { it.copy(messages = filteredList) }

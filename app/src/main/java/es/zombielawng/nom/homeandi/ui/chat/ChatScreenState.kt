@@ -39,5 +39,18 @@ data class ChatScreenState(
     /** Phase 4.2: true while a debounced search is in flight. */
     val isSearching: Boolean = false,
     /** Phase 4.3: message the user jumped to from a search result (flash highlight). */
-    val jumpToMessageId: String? = null
+    val jumpToMessageId: String? = null,
+    /** Phase 8.7: active MCP tool call status (iOS `activeToolCallStatus` parity). */
+    val activeToolCallStatus: ActiveToolCallStatus? = null
+)
+
+/**
+ * Phase 8.7: active tool call status for the pill UI (iOS `ActiveToolCallStatus`
+ * parity). Emitted by GenerationBus ToolCallStarted/Ended events.
+ */
+data class ActiveToolCallStatus(
+    val sessionId: String,
+    val toolName: String,
+    val isActive: Boolean,
+    val startTimeMs: Long = System.currentTimeMillis()
 )

@@ -22,6 +22,8 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import es.zombielawng.nom.homeandi.ui.components.ChatBubble
+import es.zombielawng.nom.homeandi.ui.components.ToolCallStatusPill
+import es.zombielawng.nom.homeandi.ui.components.toToolCallPillState
 import es.zombielawng.nom.homeandi.ui.components.TypingIndicator
 import es.zombielawng.nom.homeandi.ui.components.SessionDrawerContent
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
@@ -527,12 +529,20 @@ fun ChatScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         items(state.messages, key = { it.id }) { message ->
-                            ChatBubble(
-                                message = message,
-                                highlight = message.id == state.jumpToMessageId,
-                                onAttachmentClick = { viewModel.openAttachment(it) },
-                                onRegenerate = { viewModel.regenerate(message.id) }
-                            )
+                            // Phase 8.7: render role=tool messages as pills (iOS parity).
+                            if (message.role.lowercase() == "tool") {
+                                ToolCallStatusPill(
+                                    state = message.toToolCallPillState(),
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            } else {
+                                ChatBubble(
+                                    message = message,
+                                    highlight = message.id == state.jumpToMessageId,
+                                    onAttachmentClick = { viewModel.openAttachment(it) },
+                                    onRegenerate = { viewModel.regenerate(message.id) }
+                                )
+                            }
                         }
 
                         if (state.isAnySessionGenerating) {
@@ -541,6 +551,14 @@ fun ChatScreen(
                                     state.streamingSessionId == state.activeSession?.id
                                 val hasStreamedText = state.streamingContent.isNotEmpty() ||
                                     state.streamingReasoning.isNotEmpty()
+
+                                // Phase 8.7: active tool call pill (iOS parity).
+                                state.activeToolCallStatus?.let { activeTool ->
+                                    ToolCallStatusPill(
+                                        state = activeTool.toToolCallPillState(),
+                                        modifier = Modifier.padding(vertical = 2.dp)
+                                    )
+                                }
 
                                 when {
                                     isStreamingThisSession && hasStreamedText -> {
