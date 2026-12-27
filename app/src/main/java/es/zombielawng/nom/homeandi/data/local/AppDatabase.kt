@@ -6,14 +6,21 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 
 @Database(
-    entities = [ChatSessionEntity::class, ChatMessageEntity::class],
-    version = 5,
+    entities = [
+        ChatSessionEntity::class,
+        ChatMessageEntity::class,
+        HostPresetEntity::class,
+        PromptPresetEntity::class
+    ],
+    version = 6,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
 
     abstract fun chatSessionDao(): ChatSessionDao
     abstract fun chatMessageDao(): ChatMessageDao
+    abstract fun hostPresetDao(): HostPresetDao
+    abstract fun promptPresetDao(): PromptPresetDao
 
     companion object {
         @Volatile
@@ -78,6 +85,34 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Phase 5: host presets, prompt presets and the per-session persona
+         * column (iOS HostPreset / SystemPromptPreset parity). Built-in
+         * prompt presets are NOT seeded here — [PresetsRepository.seedBuiltinsIfEmpty]
+         * does it at app init so the fixed built-in UUIDs stay in code.
+         */
+        val MIGRATION_5_6 = object : androidx.room.migration.Migration(5, 6) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS host_presets (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "name TEXT NOT NULL, " +
+                        "host TEXT NOT NULL, " +
+                        "port INTEGER NOT NULL DEFAULT 8000, " +
+                        "keyRef TEXT, " +
+                        "createdAt INTEGER NOT NULL)"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS prompt_presets (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "name TEXT NOT NULL, " +
+                        "instructions TEXT NOT NULL, " +
+                        "isBuiltIn INTEGER NOT NULL DEFAULT 0)"
+                )
+                db.execSQL("ALTER TABLE chat_sessions ADD COLUMN systemPromptPresetId TEXT")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -85,7 +120,10 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "lm_studio_database"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(
+                        MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
+                        MIGRATION_4_5, MIGRATION_5_6
+                    )
                     .fallbackToDestructiveMigration()
                     .build()
                 INSTANCE = instance

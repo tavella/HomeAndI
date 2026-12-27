@@ -51,6 +51,8 @@ data class ExportedSession(
     val screenshotPath: String? = null,
     val isTrashed: Boolean = false,
     val trashedAt: Long? = null,
+    /** Phase 5.4: persona reference; absent in pre-Phase-5 exports (Gson → null → legacy path). */
+    val systemPromptPresetId: String? = null,
     val messages: List<ExportedMessage> = emptyList()
 )
 
@@ -100,6 +102,7 @@ class ExportImportManager(
                 screenshotPath = session.screenshotPath,
                 isTrashed = session.isTrashed,
                 trashedAt = session.trashedAt,
+                systemPromptPresetId = session.systemPromptPresetId,
                 messages = messages
             )
         }
@@ -182,7 +185,8 @@ class ExportImportManager(
         updatedAt = updatedAt,
         screenshotPath = screenshotPath,
         isTrashed = isTrashed,
-        trashedAt = trashedAt
+        trashedAt = trashedAt,
+        systemPromptPresetId = systemPromptPresetId
     )
 
     private fun ExportedMessage.toEntity(

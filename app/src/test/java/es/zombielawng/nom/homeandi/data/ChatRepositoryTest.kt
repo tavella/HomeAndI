@@ -6,9 +6,11 @@ import es.zombielawng.nom.homeandi.data.local.ChatMessageDao
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
 import es.zombielawng.nom.homeandi.data.local.ChatSessionDao
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
+import es.zombielawng.nom.homeandi.data.local.PromptPresetEntity
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.*
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
+import es.zombielawng.nom.homeandi.data.repository.PresetsRepository
 import es.zombielawng.nom.homeandi.util.NetworkResult
 import io.mockk.*
 import kotlinx.coroutines.CancellationException
@@ -37,6 +39,7 @@ class ChatRepositoryTest {
     private val chatMessageDao: ChatMessageDao = mockk(relaxed = true)
     private val apiService: HomeAndIApiService = mockk()
     private val preferencesManager: ServerPreferencesManager = mockk(relaxed = true)
+    private val presetsRepository: PresetsRepository = mockk(relaxed = true)
     private val context: android.content.Context = mockk(relaxed = true)
 
     private lateinit var server: MockWebServer
@@ -51,12 +54,16 @@ class ChatRepositoryTest {
 
         every { preferencesManager.getModelSync() } returns "meta-llama-3-8b"
         every { preferencesManager.getSystemPromptSync(any()) } returns "You are a helpful assistant."
+        // Phase 5.4: preset resolution is opt-in per session; null keeps the
+        // legacy per-model prompt path for all existing tests.
+        coEvery { presetsRepository.getPromptPreset(any()) } returns null
 
         repository = spyk(ChatRepository(
             chatSessionDao = chatSessionDao,
             chatMessageDao = chatMessageDao,
             apiService = apiService,
             preferencesManager = preferencesManager,
+            presetsRepository = presetsRepository,
             sseChatService = SseChatService(OkHttpClient(), baseUrl = server.url("/").toString()),
             context = context
         ))
@@ -342,6 +349,59 @@ class ChatRepositoryTest {
         assertEquals(sessionPrompt, messages[0].asJsonObject.get("content").asString)
 
         verify { preferencesManager.getSystemPromptSync(sessionModel) }
+    }
+
+    @Test
+    fun `streamSendMessage uses persona preset instructions when the session has a preset id`() = runTest {
+        val sessionId = "session-persona"
+        val personaSession = ChatSessionEntity(
+            id = sessionId,
+            title = "Persona chat",
+            modelName = "meta-llama-3-8b",
+            systemPromptPresetId = "persona-1"
+        )
+        coEvery { chatSessionDao.getSessionById(sessionId) } returns personaSession
+        coEvery { presetsRepository.getPromptPreset("persona-1") } returns PromptPresetEntity(
+            id = "persona-1",
+            name = "Pirate",
+            instructions = "ARR, ye respond like a pirate.",
+            isBuiltIn = false
+        )
+        val userMsg = ChatMessageEntity(id = "msg-p1", sessionId = sessionId, role = "user", content = "Ahoy")
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(userMsg)
+
+        server.enqueue(sseResponse(sseBody(contentChunk("ARR"))))
+
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "Ahoy", isWebSearchActive = false).collect { }
+
+        val body = requestBodyOf(server.takeRequest())
+        val messages = body.getAsJsonArray("messages")
+        assertEquals("ARR, ye respond like a pirate.", messages[0].asJsonObject.get("content").asString)
+        // The legacy per-model pref must not be consulted when a preset resolves.
+        verify(exactly = 0) { preferencesManager.getSystemPromptSync(any()) }
+    }
+
+    @Test
+    fun `streamSendMessage falls back to the legacy prompt when the preset id dangles`() = runTest {
+        val sessionId = "session-dangling"
+        val danglingSession = ChatSessionEntity(
+            id = sessionId,
+            title = "Dangling persona",
+            modelName = "meta-llama-3-8b",
+            systemPromptPresetId = "deleted-preset"
+        )
+        coEvery { chatSessionDao.getSessionById(sessionId) } returns danglingSession
+        // setUp stubs getPromptPreset(any()) → null: the preset was deleted.
+        val userMsg = ChatMessageEntity(id = "msg-d1", sessionId = sessionId, role = "user", content = "Hello")
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(userMsg)
+
+        server.enqueue(sseResponse(sseBody(contentChunk("Hi"))))
+
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "Hello", isWebSearchActive = false).collect { }
+
+        val body = requestBodyOf(server.takeRequest())
+        val messages = body.getAsJsonArray("messages")
+        assertEquals("You are a helpful assistant.", messages[0].asJsonObject.get("content").asString)
     }
 
     @Test

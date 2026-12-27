@@ -39,6 +39,7 @@ open class ChatRepository(
     private val apiService: HomeAndIApiService,
     private val preferencesManager: ServerPreferencesManager,
     private val sseChatService: SseChatService,
+    private val presetsRepository: PresetsRepository,
     private val context: Context? = null
 ) {
     private val gson = Gson()
@@ -68,7 +69,10 @@ open class ChatRepository(
             title = title,
             modelName = modelName,
             createdAt = System.currentTimeMillis(),
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            // Phase 5.4: new chats inherit the globally active persona
+            // (iOS MainView.createAndSelectNewSession parity).
+            systemPromptPresetId = preferencesManager.getActivePromptPresetIdSync()
         )
         chatSessionDao.insertSession(newSession)
         newSession
@@ -323,7 +327,9 @@ open class ChatRepository(
         while (loopCount < maxLoops) {
             loopCount++
             val historyEntities = chatMessageDao.getMessagesForSessionSync(sessionId)
-            val apiMessages = buildBudgetedApiMessages(historyEntities, model, isSearchAllowed)
+            val apiMessages = buildBudgetedApiMessages(
+                historyEntities, model, isSearchAllowed, session?.systemPromptPresetId
+            )
 
             val request = ChatCompletionRequest(
                 model = model,
@@ -608,12 +614,13 @@ open class ChatRepository(
      * history pruned to the model's context budget (Phase 2.7) + tool-call
      * group sanitization (orphan protection).
      */
-    private fun buildBudgetedApiMessages(
+    private suspend fun buildBudgetedApiMessages(
         historyEntities: List<ChatMessageEntity>,
         model: String,
-        isSearchAllowed: Boolean
+        isSearchAllowed: Boolean,
+        systemPromptPresetId: String? = null
     ): List<ApiMessage> {
-        val systemPrompt = buildSystemPrompt(model, isSearchAllowed)
+        val systemPrompt = buildSystemPrompt(model, isSearchAllowed, systemPromptPresetId)
         val historyMessages = buildHistoryMessages(historyEntities)
         val maxContext = ContextBudgeter.resolveMaxContext(
             lastKnownModels.find { it.id == model }?.maxContextLength
@@ -631,8 +638,21 @@ open class ChatRepository(
         ContextBudgeter.estimateTokenCount(gson.toJson(listOf(fetchWebDataTool)))
     }
 
-    private fun buildSystemPrompt(model: String, isSearchAllowed: Boolean): String {
-        val baseSystemPrompt = preferencesManager.getSystemPromptSync(model)
+    /**
+     * Phase 5.4 persona resolution (single injection point):
+     *  - [systemPromptPresetId] set AND resolvable → the preset's instructions;
+     *  - NULL or dangling id (preset deleted) → legacy per-model
+     *    `system_prompt_<model>` pref (pre-Phase-5 sessions keep working).
+     */
+    private suspend fun buildSystemPrompt(
+        model: String,
+        isSearchAllowed: Boolean,
+        systemPromptPresetId: String? = null
+    ): String {
+        val presetInstructions = systemPromptPresetId
+            ?.let { presetsRepository.getPromptPreset(it)?.instructions }
+        val baseSystemPrompt = presetInstructions
+            ?: preferencesManager.getSystemPromptSync(model)
         return if (isSearchAllowed) {
             val toolInstruction = """
                 You have access to a tool named `fetch_web_data`.
@@ -806,7 +826,13 @@ open class ChatRepository(
         return loadedIds
     }
 
-    suspend fun testConnection(): NetworkResult<List<ModelData>> = withContext(Dispatchers.IO) {
+    /**
+     * Phase 5.3: on success the endpoint is recorded as last-successful
+     * (iOS `fetchModels` parity) so the next launch honours it. On failure
+     * the honour flag is cleared — except for the silent launch check
+     * ([isLaunchCheck] = true), mirroring iOS `if !isLaunchCheck`.
+     */
+    suspend fun testConnection(isLaunchCheck: Boolean = false): NetworkResult<List<ModelData>> = withContext(Dispatchers.IO) {
         try {
             val response = apiService.getModels()
             if (response.isSuccessful && response.body() != null) {
@@ -832,11 +858,17 @@ open class ChatRepository(
                     rawModels
                 }
 
+                preferencesManager.recordSuccessfulConnection(
+                    preferencesManager.getHostSync(),
+                    preferencesManager.getPortSync()
+                )
                 NetworkResult.Success(models)
             } else {
+                if (!isLaunchCheck) preferencesManager.clearLastConnectionSuccess()
                 NetworkResult.Error("Server returned code ${response.code()}")
             }
         } catch (e: Exception) {
+            if (!isLaunchCheck) preferencesManager.clearLastConnectionSuccess()
             NetworkResult.Error("Failed to reach server: ${e.localizedMessage ?: "Host unreachable"}", e)
         }
     }

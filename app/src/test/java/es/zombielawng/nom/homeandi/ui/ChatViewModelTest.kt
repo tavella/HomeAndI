@@ -11,6 +11,7 @@ import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
+import es.zombielawng.nom.homeandi.data.repository.PresetsRepository
 import es.zombielawng.nom.homeandi.ui.chat.ChatViewModel
 import es.zombielawng.nom.homeandi.util.NetworkResult
 import io.mockk.*
@@ -35,6 +36,7 @@ class ChatViewModelTest {
     private val application: Application = mockk(relaxed = true)
     private val repository: ChatRepository = mockk(relaxed = true)
     private val preferencesManager: ServerPreferencesManager = mockk(relaxed = true)
+    private val presetsRepository: PresetsRepository = mockk(relaxed = true)
     private val workManager: WorkManager = mockk(relaxed = true)
     private val sessionsFlow = MutableStateFlow<List<ChatSessionEntity>>(emptyList())
     private lateinit var viewModel: ChatViewModel
@@ -52,8 +54,10 @@ class ChatViewModelTest {
         every { repository.getActiveSessions() } returns sessionsFlow
         every { repository.getMessagesForSession(any()) } returns flowOf(emptyList())
         every { preferencesManager.getLastSessionIdSync() } returns "session-1"
+        // Phase 5.4: the persona switcher collects the preset library eagerly.
+        every { presetsRepository.observePromptPresets() } returns flowOf(emptyList())
 
-        viewModel = ChatViewModel(application, repository, preferencesManager, workManager)
+        viewModel = ChatViewModel(application, repository, preferencesManager, presetsRepository, workManager)
         testDispatcher.scheduler.advanceUntilIdle()
     }
 
@@ -187,7 +191,7 @@ class ChatViewModelTest {
         
         // Re-init VM to pick up the new flow (or mock it before init)
         // Since it's init-time observation, we'll recreate it for this specific test
-        val vm = ChatViewModel(application, repository, preferencesManager, workManager)
+        val vm = ChatViewModel(application, repository, preferencesManager, presetsRepository, workManager)
         testDispatcher.scheduler.advanceUntilIdle()
 
         // Simulate Running state for session-2
@@ -220,6 +224,32 @@ class ChatViewModelTest {
                     it.tags.contains("${ChatViewModel.TAG_PREFIX_SESSION}session-1")
                 }
             ) 
+        }
+    }
+
+    @Test
+    fun `setSessionPersona persists the persona id on the session`() = runTest {
+        viewModel.setSessionPersona("session-1", "persona-2")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        coVerify {
+            repository.updateSession(
+                match { it.id == "session-1" && it.systemPromptPresetId == "persona-2" }
+            )
+        }
+        assertEquals(
+            "persona-2",
+            viewModel.uiState.value.sessions.first { it.id == "session-1" }.systemPromptPresetId
+        )
+    }
+
+    @Test
+    fun `setSessionPersona with null clears back to the legacy prompt path`() = runTest {
+        viewModel.setSessionPersona("session-1", null)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        coVerify {
+            repository.updateSession(match { it.id == "session-1" && it.systemPromptPresetId == null })
         }
     }
 }

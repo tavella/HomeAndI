@@ -4,6 +4,7 @@ import android.app.Application
 import es.zombielawng.nom.homeandi.BuildConfig
 import es.zombielawng.nom.homeandi.data.local.AppDatabase
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
+import es.zombielawng.nom.homeandi.data.repository.PresetsRepository
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.DynamicUrlInterceptor
 import es.zombielawng.nom.homeandi.data.remote.HomeAndIApiService
@@ -13,6 +14,9 @@ import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
@@ -36,6 +40,10 @@ class HomeAndIApplication : Application() {
     lateinit var repository: ChatRepository
         private set
 
+    /** Phase 5.1/5.4: host + prompt preset CRUD and built-in seeding. */
+    lateinit var presetsRepository: PresetsRepository
+        private set
+
     override fun onCreate() {
         super.onCreate()
 
@@ -44,6 +52,17 @@ class HomeAndIApplication : Application() {
 
         // 2. Initialize Preferences Manager
         preferencesManager = ServerPreferencesManager(this)
+
+        // 2b. Phase 5.3: apply the iOS 3-rule launch policy BEFORE anything
+        // reads host/port (honour last successful endpoint, else defaults).
+        preferencesManager.applyConnectionSettingsPolicy()
+
+        // 2c. Phase 5.1/5.4: presets repository + idempotent built-in seed.
+        presetsRepository = PresetsRepository(
+            hostPresetDao = database.hostPresetDao(),
+            promptPresetDao = database.promptPresetDao(),
+            secretStore = preferencesManager.secretStore
+        )
 
         // 3. Initialize Dynamic OkHttp Interceptor
         dynamicUrlInterceptor = DynamicUrlInterceptor(preferencesManager)
@@ -92,8 +111,14 @@ class HomeAndIApplication : Application() {
             apiService = apiService,
             preferencesManager = preferencesManager,
             sseChatService = sseChatService,
+            presetsRepository = presetsRepository,
             context = this
         )
+
+        // 6b. Phase 5.4: seed the five built-in personas once (idempotent).
+        CoroutineScope(Dispatchers.IO).launch {
+            presetsRepository.seedBuiltinsIfEmpty()
+        }
 
         // 7. Phase 4.4: purge trash older than 30 days (iOS purgeExpiredTrashedChats
         //    parity) at launch + daily via WorkManager.

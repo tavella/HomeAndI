@@ -14,7 +14,13 @@ data class ChatSessionEntity(
     /** Phase 4.4 soft delete (iOS parity: Conversation.isTrashed). */
     val isTrashed: Boolean = false,
     /** When the session moved to the trash; null while not trashed. */
-    val trashedAt: Long? = null
+    val trashedAt: Long? = null,
+    /**
+     * Phase 5.4: per-session persona (iOS `Conversation.systemPromptPresetId`
+     * parity). NULL keeps the legacy per-model `system_prompt_<model>` pref
+     * path; non-NULL resolves to a row in `prompt_presets` at send time.
+     */
+    val systemPromptPresetId: String? = null
 )
 
 @Entity(

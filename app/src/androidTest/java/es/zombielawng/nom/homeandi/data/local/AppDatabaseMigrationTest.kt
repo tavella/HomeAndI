@@ -10,11 +10,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * Phase 4: v4 → v5 migration test.
+ * Phase 4: v4 → v5 migration test. Phase 5 extends it with v5 → v6.
  *
  * Verifies the upgrade path that real devices take (the Pixel Fold carries a
- * live v4 database): the trash columns get added with the right defaults and
- * existing rows are untouched. Search needs no schema change — it runs as a
+ * live database): the trash columns get added with the right defaults and
+ * existing rows are untouched; v6 adds the host/prompt preset tables plus the
+ * per-session persona column. Search needs no schema change — it runs as a
  * Kotlin-side scan (see the AppDatabase companion note).
  *
  * Schema JSONs live in app/schemas and are wired as androidTest assets in
@@ -89,6 +90,50 @@ class AppDatabaseMigrationTest {
         purged.bindLong(1, System.currentTimeMillis())
         purged.bindLong(2, System.currentTimeMillis())
         assertEquals(1, purged.executeUpdateDelete())
+    }
+
+    @Test
+    fun migrate5to6_addsPresetTablesAndPersonaColumn() {
+        // Room creates the full v5 schema from the exported 5.json asset;
+        // isTrashed is NOT NULL with no default, so seed it explicitly.
+        helper.createDatabase(DATABASE_NAME + "_56", 5).use { db ->
+            db.execSQL(
+                "INSERT INTO chat_sessions (id, title, modelName, createdAt, updatedAt, screenshotPath, isTrashed) " +
+                        "VALUES ('s1', 'Café trip', 'test-model', 1000, 2000, NULL, 0)"
+            )
+        }
+
+        val db = helper.runMigrationsAndValidate(
+            DATABASE_NAME + "_56", 6, true, AppDatabase.MIGRATION_5_6
+        )
+
+        // Pre-existing sessions get a NULL persona id → legacy per-model path.
+        db.query("SELECT systemPromptPresetId, title FROM chat_sessions WHERE id = 's1'").use { cursor ->
+            assertEquals(true, cursor.moveToFirst())
+            assertEquals(true, cursor.isNull(0))
+            assertEquals("Café trip", cursor.getString(1))
+        }
+
+        // Both preset tables are live and usable after the migration.
+        db.execSQL(
+            "INSERT INTO prompt_presets (id, name, instructions, isBuiltIn) " +
+                    "VALUES ('p1', 'Concise', 'Be brief.', 1)"
+        )
+        db.query("SELECT name, isBuiltIn FROM prompt_presets WHERE id = 'p1'").use { cursor ->
+            assertEquals(true, cursor.moveToFirst())
+            assertEquals("Concise", cursor.getString(0))
+            assertEquals(1, cursor.getInt(1))
+        }
+        db.execSQL(
+            "INSERT INTO host_presets (id, name, host, port, keyRef, createdAt) " +
+                    "VALUES ('h1', 'Home', '10.0.0.5', 8000, NULL, 5)"
+        )
+        db.query("SELECT host, port, keyRef FROM host_presets WHERE id = 'h1'").use { cursor ->
+            assertEquals(true, cursor.moveToFirst())
+            assertEquals("10.0.0.5", cursor.getString(0))
+            assertEquals(8000, cursor.getInt(1))
+            assertEquals(true, cursor.isNull(2)) // keyRef starts NULL (no key stored)
+        }
     }
 
     private companion object {

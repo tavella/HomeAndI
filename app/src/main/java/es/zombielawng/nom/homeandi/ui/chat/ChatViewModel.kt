@@ -12,9 +12,11 @@ import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.GenerationBus
 import es.zombielawng.nom.homeandi.data.GenerationEvent
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
+import es.zombielawng.nom.homeandi.data.local.PromptPresetEntity
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.ModelData
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
+import es.zombielawng.nom.homeandi.data.repository.PresetsRepository
 import es.zombielawng.nom.homeandi.data.worker.ChatWorker
 import es.zombielawng.nom.homeandi.util.DiagnosticDataProcessor
 import es.zombielawng.nom.homeandi.util.NetworkResult
@@ -22,16 +24,23 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class ChatViewModel(
     private val application: Application,
     private val repository: ChatRepository,
     private val preferencesManager: ServerPreferencesManager,
+    private val presetsRepository: PresetsRepository,
     private val workManager: WorkManager = WorkManager.getInstance(application)
 ) : AndroidViewModel(application) {
 
     private val _uiState = MutableStateFlow(ChatScreenState())
     val uiState: StateFlow<ChatScreenState> = _uiState.asStateFlow()
+
+    /** Phase 5.4: persona library for the chat-header switcher. */
+    val promptPresets: StateFlow<List<PromptPresetEntity>> =
+        presetsRepository.observePromptPresets()
+            .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private var messageSubscriptionJob: Job? = null
     private var workStatusJob: Job? = null
@@ -50,7 +59,9 @@ class ChatViewModel(
 
     init {
         observeSessions()
-        fetchLoadedModels()
+        // Phase 5.3: silent, bounded launch check — never clears the
+        // last-successful honour flag on failure.
+        fetchLoadedModels(isLaunchCheck = true)
         observeGlobalWorkStatus()
         observeScreenshotsEnabledSetting()
         observeGenerationBus()
@@ -290,9 +301,14 @@ class ChatViewModel(
         }
     }
 
-    fun fetchLoadedModels() {
+    fun fetchLoadedModels(isLaunchCheck: Boolean = false) {
         viewModelScope.launch {
-            val result = repository.testConnection()
+            // Phase 5.3: the silent launch check is bounded (iOS parity: 6 s
+            // test timeout) and never clears the last-successful honour flag;
+            // explicit refreshes (model load/unload, Settings) count as manual.
+            val result = withTimeoutOrNull(LAUNCH_CHECK_TIMEOUT_MS) {
+                repository.testConnection(isLaunchCheck = isLaunchCheck)
+            } ?: NetworkResult.Error("Connection timed out")
             if (result is NetworkResult.Success) {
                 val allModels = result.data
                 val loaded = allModels.filter { m -> m.isLoaded }
@@ -387,6 +403,25 @@ class ChatViewModel(
     fun deleteSession(sessionId: String) {
         viewModelScope.launch {
             repository.trashSession(sessionId)
+        }
+    }
+
+    /**
+     * Phase 5.4: assign (or clear → legacy per-model prompt) the persona of a
+     * session from the chat-header switcher. NULL = legacy path.
+     */
+    fun setSessionPersona(sessionId: String, presetId: String?) {
+        viewModelScope.launch {
+            val session = _uiState.value.sessions.find { it.id == sessionId } ?: return@launch
+            val updatedSession = session.copy(systemPromptPresetId = presetId)
+            repository.updateSession(updatedSession)
+            _uiState.update { state ->
+                val updatedList = state.sessions.map { if (it.id == sessionId) updatedSession else it }
+                state.copy(
+                    sessions = updatedList,
+                    activeSession = if (state.activeSession?.id == sessionId) updatedSession else state.activeSession
+                )
+            }
         }
     }
 
@@ -582,16 +617,20 @@ class ChatViewModel(
 
         /** Phase 4.2: iOS parity — search debounce window. */
         private const val SEARCH_DEBOUNCE_MS = 300L
+
+        /** Phase 5.3: iOS `ConnectionManager` test timeout parity (6 s). */
+        const val LAUNCH_CHECK_TIMEOUT_MS = 6_000L
     }
 
     class Factory(
         private val application: Application,
         private val repository: ChatRepository,
-        private val preferencesManager: ServerPreferencesManager
+        private val preferencesManager: ServerPreferencesManager,
+        private val presetsRepository: PresetsRepository
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return ChatViewModel(application, repository, preferencesManager) as T
+            return ChatViewModel(application, repository, preferencesManager, presetsRepository) as T
         }
     }
 }

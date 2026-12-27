@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -173,6 +174,33 @@ class ExportImportManagerTest {
         val imported = freshSessions.sessions["s1"]!!
         assertTrue(imported.isTrashed)
         assertEquals(3_000L, imported.trashedAt)
+    }
+
+    @Test
+    fun `persona preset id survives an export round trip`() = runTest {
+        seedSession()
+        sessionDao.sessions["s1"] =
+            sessionDao.sessions["s1"]!!.copy(systemPromptPresetId = "persona-abc")
+
+        val json = manager.exportToJson()
+        assertTrue(json.contains("\"systemPromptPresetId\":\"persona-abc\""))
+
+        val freshSessions = FakeSessionDao()
+        ExportImportManager(freshSessions, FakeMessageDao(freshSessions)).importFromJson(json)
+
+        assertEquals("persona-abc", freshSessions.sessions["s1"]!!.systemPromptPresetId)
+    }
+
+    @Test
+    fun `pre-Phase-5 exports without the persona field import as null`() = runTest {
+        seedSession() // no preset id → Gson omits the null field entirely
+        val json = manager.exportToJson()
+        assertTrue(!json.contains("systemPromptPresetId"))
+
+        val freshSessions = FakeSessionDao()
+        ExportImportManager(freshSessions, FakeMessageDao(freshSessions)).importFromJson(json)
+
+        assertNull(freshSessions.sessions["s1"]!!.systemPromptPresetId)
     }
 
     // ---------- fakes ----------

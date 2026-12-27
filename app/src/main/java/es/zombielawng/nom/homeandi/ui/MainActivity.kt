@@ -25,12 +25,12 @@ class MainActivity : ComponentActivity() {
 
     private val chatViewModel: ChatViewModel by viewModels {
         val app = application as HomeAndIApplication
-        ChatViewModel.Factory(app, app.repository, app.preferencesManager)
+        ChatViewModel.Factory(app, app.repository, app.preferencesManager, app.presetsRepository)
     }
 
     private val settingsViewModel: SettingsViewModel by viewModels {
         val app = application as HomeAndIApplication
-        SettingsViewModel.Factory(app.preferencesManager, app.repository, app)
+        SettingsViewModel.Factory(app.preferencesManager, app.repository, app.presetsRepository, app)
     }
 
     private val trashViewModel: TrashViewModel by viewModels {
@@ -60,13 +60,29 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    var currentScreen by remember { mutableStateOf(Screen.Chat) }
+                    // Phase 5.5: real first-run setup gate — a fresh install
+                    // (no saved connection, nothing skipped) lands on the
+                    // setup-mode Settings screen instead of Chat.
+                    var currentScreen by remember {
+                        mutableStateOf(
+                            if (preferencesManager.hasConfiguredConnectionSync()) Screen.Chat
+                            else Screen.InitialSetup
+                        )
+                    }
 
                     when (currentScreen) {
                         Screen.Chat -> {
                             ChatScreen(
                                 viewModel = chatViewModel,
                                 onOpenSettings = { currentScreen = Screen.Settings }
+                            )
+                        }
+                        Screen.InitialSetup -> {
+                            SettingsScreen(
+                                viewModel = settingsViewModel,
+                                onBack = { currentScreen = Screen.Chat },
+                                isInitialSetup = true,
+                                onSetupComplete = { currentScreen = Screen.Chat }
                             )
                         }
                         Screen.Settings -> {
@@ -91,6 +107,7 @@ class MainActivity : ComponentActivity() {
 
 private enum class Screen {
     Chat,
+    InitialSetup,
     Settings,
     DeletedChats
 }

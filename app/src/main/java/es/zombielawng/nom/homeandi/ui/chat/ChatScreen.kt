@@ -78,6 +78,9 @@ fun ChatScreen(
     var showAttachmentDialog by remember { mutableStateOf(false) }
     var showNewSessionModelDialog by remember { mutableStateOf(false) }
     var showSwitchModelDialog by remember { mutableStateOf(false) }
+    // Phase 5.4: per-chat persona switcher (iOS SystemPromptSwitcherSheetView parity).
+    var showPersonaDialog by remember { mutableStateOf(false) }
+    val promptPresets by viewModel.promptPresets.collectAsState()
 
     // Scroll direction tracking
     var previousIndex by remember { mutableStateOf(listState.firstVisibleItemIndex) }
@@ -413,9 +416,9 @@ fun ChatScreen(
                                 }
                             }
                             Row(
-                                modifier = Modifier.clickable { 
+                                modifier = Modifier.clickable {
                                     viewModel.fetchLoadedModels()
-                                    showSwitchModelDialog = true 
+                                    showSwitchModelDialog = true
                                 },
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -428,6 +431,29 @@ fun ChatScreen(
                                 Icon(
                                     Icons.Rounded.SwapHoriz,
                                     contentDescription = "Switch Model",
+                                    modifier = Modifier.size(12.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            // Phase 5.4: persona chip — opens the per-chat switcher.
+                            Row(
+                                modifier = Modifier
+                                    .padding(start = 12.dp)
+                                    .clickable { showPersonaDialog = true },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val personaName = state.activeSession?.systemPromptPresetId
+                                    ?.let { id -> promptPresets.find { it.id == id }?.name }
+                                    ?: "Default"
+                                Text(
+                                    text = "Persona: $personaName",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Icon(
+                                    Icons.Rounded.Psychology,
+                                    contentDescription = "Switch Persona",
                                     modifier = Modifier.size(12.dp),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -957,6 +983,129 @@ fun ChatScreen(
             onDismiss = { showSwitchModelDialog = false }
         )
     }
+
+    // Phase 5.4: per-chat persona switcher (iOS SystemPromptSwitcherSheetView).
+    if (showPersonaDialog) {
+        PersonaSwitcherDialog(
+            presets = promptPresets,
+            selectedPresetId = state.activeSession?.systemPromptPresetId,
+            onSelect = { presetId ->
+                state.activeSession?.id?.let { sessionId ->
+                    viewModel.setSessionPersona(sessionId, presetId)
+                }
+                showPersonaDialog = false
+            },
+            onDismiss = { showPersonaDialog = false }
+        )
+    }
+}
+
+/**
+ * Phase 5.4: modal counterpart of iOS `SystemPromptSwitcherSheetView` —
+ * pick the persona for THIS conversation. Selecting by preset id (not a
+ * text snapshot as on iOS) keeps the chat in sync with later preset edits;
+ * legacy sessions (null id) show no selection until one is chosen.
+ * Deviation: no inline "New" prompt creation here — personas are created in
+ * Settings → System Prompts.
+ */
+@Composable
+fun PersonaSwitcherDialog(
+    presets: List<es.zombielawng.nom.homeandi.data.local.PromptPresetEntity>,
+    selectedPresetId: String?,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var expandedPromptId by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("System Prompt") },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "Select the persona and behavior guidelines for this conversation.",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.outline
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 400.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(presets, key = { it.id }) { preset ->
+                        val isSelected = preset.id == selectedPresetId
+                        val isExpanded = expandedPromptId == preset.id
+                        Card(
+                            onClick = { onSelect(preset.id) },
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isSelected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                }
+                            )
+                        ) {
+                            Column(Modifier.padding(12.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = preset.name,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (preset.isBuiltIn) {
+                                        Spacer(Modifier.width(6.dp))
+                                        AssistChip(
+                                            onClick = {},
+                                            label = {
+                                                Text("Built-in", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        )
+                                    }
+                                    if (isSelected) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Icon(
+                                            Icons.Rounded.CheckCircle,
+                                            contentDescription = "Selected",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = preset.instructions,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                )
+                                TextButton(
+                                    onClick = {
+                                        expandedPromptId = if (isExpanded) null else preset.id
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
+                                ) {
+                                    Text(
+                                        text = if (isExpanded) "Show Less" else "View Full Prompt",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done")
+            }
+        }
+    )
 }
 
 @Composable
