@@ -705,7 +705,7 @@ class ChatRepositoryTest {
     }
 
     @Test
-    fun `testConnection detects oMLX backend merges loaded status and routes model actions to admin endpoints`() = runTest {
+    fun `testConnection detects oMLX backend merges loaded status and skips ladder for loaded models`() = runTest {
         // oMLX shape: "data" present, "models" absent
         coEvery { apiService.getModels() } returns Response.success(
             ModelListResponse(models = null, data = listOf(ModelData(id = "mlx-community/Llama-3-8B")))
@@ -720,13 +720,34 @@ class ChatRepositoryTest {
         assertEquals(1, models.size)
         assertTrue(models[0].isLoaded)
 
-        // With oMLX backend detected, load must route to the admin endpoint
-        coEvery { apiService.loadModelOmlx(any()) } returns Response.success(Unit)
+        // Phase 6.1: the status pre-check sees the model already loaded, so the
+        // load is a no-op success that never hits any load endpoint (iOS parity).
+        val loadResult = repository.loadModel("mlx-community/Llama-3-8B")
+        assertTrue(loadResult is NetworkResult.Success)
+        coVerify(exactly = 0) { apiService.loadModelV1Path(any(), any()) }
+        coVerify(exactly = 0) { apiService.loadModelOmlx(any()) }
+        coVerify(exactly = 0) { apiService.loadModelLmStudio(any()) }
+    }
+
+    @Test
+    fun `loadModel on oMLX routes an unloaded model through the v1 ladder`() = runTest {
+        // oMLX shape: "data" present, "models" absent; status reports nothing loaded.
+        coEvery { apiService.getModels() } returns Response.success(
+            ModelListResponse(models = null, data = listOf(ModelData(id = "mlx-community/Llama-3-8B")))
+        )
+        val statusJson = """{"models":[{"id":"mlx-community/Llama-3-8B","loaded":false}]}"""
+        coEvery { apiService.getModelsStatus() } returns Response.success(JsonParser.parseString(statusJson))
+        repository.testConnection()
+
+        // Primary ladder endpoint succeeds; the admin fallback must not be reached.
+        coEvery { apiService.loadModelV1Path(any(), any()) } returns Response.success(Unit)
 
         val loadResult = repository.loadModel("mlx-community/Llama-3-8B")
 
         assertTrue(loadResult is NetworkResult.Success)
-        coVerify { apiService.loadModelOmlx("mlx-community/Llama-3-8B") }
+        // Path segment keeps "/" unencoded but is percent-encoded per segment.
+        coVerify { apiService.loadModelV1Path("mlx-community/Llama-3-8B", any()) }
+        coVerify(exactly = 0) { apiService.loadModelOmlx(any()) }
         coVerify(exactly = 0) { apiService.loadModelLmStudio(any()) }
     }
 }

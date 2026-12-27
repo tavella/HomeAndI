@@ -3,6 +3,7 @@ package es.zombielawng.nom.homeandi.data.preferences
 import android.content.Context
 import android.content.SharedPreferences
 import es.zombielawng.nom.homeandi.data.local.BuiltinPromptPresets
+import es.zombielawng.nom.homeandi.data.remote.OmlxModelSettings
 import es.zombielawng.nom.homeandi.data.security.SecretManager
 import es.zombielawng.nom.homeandi.data.security.SecretStore
 import kotlinx.coroutines.flow.Flow
@@ -302,7 +303,45 @@ class ServerPreferencesManager(
         _activePromptPresetIdFlow.value = presetId
     }
 
+    // ---------- Phase 6.2: per-model settings cache ----------
 
+    /**
+     * iOS `ConnectionManager.settings(for:)` parity: a JSON dict of model id
+     * -> [OmlxModelSettings] persisted in prefs. Used to (a) prefill the
+     * settings sheet across restarts and (b) merge per-model inference
+     * parameters into outgoing chat requests. Callers mirror alias<->id keys
+     * the same way iOS does (both entries point at the same settings object).
+     */
+    private val settingsCacheGson = com.google.gson.Gson()
+
+    private fun readSettingsCache(): MutableMap<String, OmlxModelSettings> {
+        val raw = prefs.getString(KEY_MODEL_SETTINGS_CACHE, null) ?: return mutableMapOf()
+        return try {
+            val type = object : com.google.gson.reflect.TypeToken<MutableMap<String, OmlxModelSettings>>() {}.type
+            settingsCacheGson.fromJson<MutableMap<String, OmlxModelSettings>>(raw, type) ?: mutableMapOf()
+        } catch (e: Exception) {
+            mutableMapOf()
+        }
+    }
+
+    fun getModelSettings(modelId: String): OmlxModelSettings? = readSettingsCache()[modelId]
+
+    fun saveModelSettings(modelId: String, settings: OmlxModelSettings) {
+        val cache = readSettingsCache()
+        cache[modelId] = settings
+        prefs.edit()
+            .putString(KEY_MODEL_SETTINGS_CACHE, settingsCacheGson.toJson(cache))
+            .apply()
+    }
+
+    fun removeModelSettings(modelId: String) {
+        val cache = readSettingsCache()
+        if (cache.remove(modelId) != null) {
+            prefs.edit()
+                .putString(KEY_MODEL_SETTINGS_CACHE, settingsCacheGson.toJson(cache))
+                .apply()
+        }
+    }
 
 
 
@@ -327,6 +366,8 @@ class ServerPreferencesManager(
         const val KEY_HAS_CONFIGURED_CONNECTION = "has_configured_connection"
         /** Phase 5.4: globally selected persona preset id. */
         const val KEY_ACTIVE_PROMPT_PRESET_ID = "active_prompt_preset_id"
+        /** Phase 6.2: JSON dict of model id -> per-model inference settings. */
+        const val KEY_MODEL_SETTINGS_CACHE = "model_settings_cache"
 
 
 

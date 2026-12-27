@@ -13,7 +13,15 @@ data class ChatCompletionRequest(
     @SerializedName("stream") val stream: Boolean = false,
     @SerializedName("stream_options") val streamOptions: StreamOptions? = null,
     @SerializedName("tools") val tools: List<ChatToolDefinition>? = null,
-    @SerializedName("tool_choice") val toolChoice: String? = null
+    @SerializedName("tool_choice") val toolChoice: String? = null,
+    // Phase 6.2: oMLX per-model inference settings (iOS
+    // `streamChatEvents` "Apply Model-specific Inference Settings"). Gson
+    // omits nulls, so unset fields never appear on the wire.
+    @SerializedName("top_p") val topP: Double? = null,
+    @SerializedName("top_k") val topK: Int? = null,
+    @SerializedName("min_p") val minP: Double? = null,
+    @SerializedName("repetition_penalty") val repetitionPenalty: Double? = null,
+    @SerializedName("presence_penalty") val presencePenalty: Double? = null
 )
 
 /**

@@ -45,6 +45,14 @@ open class ChatRepository(
     private val gson = Gson()
     private var isOmlxBackend: Boolean = false
 
+    /**
+     * Phase 6.1: bidirectional alias map discovered from the oMLX status
+     * endpoint (iOS `HomeAIClient.aliasMap` parity). Populated by
+     * [testConnection]; consumed by the load/unload ladder alias-retry and
+     * the per-model settings/profile endpoints.
+     */
+    private val modelAliasMap: MutableMap<String, String> = mutableMapOf()
+
     /** Last model list seen from the server; used to resolve real max context lengths. */
     @Volatile
     private var lastKnownModels: List<ModelData> = emptyList()
@@ -327,14 +335,27 @@ open class ChatRepository(
         while (loopCount < maxLoops) {
             loopCount++
             val historyEntities = chatMessageDao.getMessagesForSessionSync(sessionId)
+            // Phase 6.2: per-model settings (settings sheet / applied profiles)
+            // drive inference parameters + context budget, iOS
+            // `streamChatEvents` "Apply Model-specific Inference Settings" parity.
+            val modelSettings = preferencesManager.getModelSettings(model)
+                ?: modelAliasMap[model]?.let { preferencesManager.getModelSettings(it) }
+
             val apiMessages = buildBudgetedApiMessages(
-                historyEntities, model, isSearchAllowed, session?.systemPromptPresetId
+                historyEntities, model, isSearchAllowed, session?.systemPromptPresetId,
+                maxContextOverride = modelSettings?.maxContextWindow
             )
 
             val request = ChatCompletionRequest(
                 model = model,
                 messages = apiMessages,
-                temperature = 0.7,
+                temperature = modelSettings?.temperature ?: 0.7,
+                maxTokens = modelSettings?.maxTokens,
+                topP = modelSettings?.topP,
+                topK = modelSettings?.topK,
+                minP = modelSettings?.minP,
+                repetitionPenalty = modelSettings?.repetitionPenalty,
+                presencePenalty = modelSettings?.presencePenalty,
                 tools = if (isSearchAllowed) listOf(fetchWebDataTool) else null
             )
 
@@ -618,12 +639,15 @@ open class ChatRepository(
         historyEntities: List<ChatMessageEntity>,
         model: String,
         isSearchAllowed: Boolean,
-        systemPromptPresetId: String? = null
+        systemPromptPresetId: String? = null,
+        /** Phase 6.2: per-model settings `max_context_window` wins when set. */
+        maxContextOverride: Int? = null
     ): List<ApiMessage> {
         val systemPrompt = buildSystemPrompt(model, isSearchAllowed, systemPromptPresetId)
         val historyMessages = buildHistoryMessages(historyEntities)
+        // iOS: settings.maxContextWindow ?? model.maxContextLength ?? 40960.
         val maxContext = ContextBudgeter.resolveMaxContext(
-            lastKnownModels.find { it.id == model }?.maxContextLength
+            maxContextOverride ?: lastKnownModels.find { it.id == model }?.maxContextLength
         )
         val toolsSchemaTokens = if (isSearchAllowed) toolsSchemaTokensEstimate else 0
         return ContextBudgeter.buildBudgetedMessages(
@@ -776,54 +800,83 @@ open class ChatRepository(
     }
 
     /**
-     * Executes ping/connectivity test against HomeAndI server (/v1/models).
+     * Phase 6.1: parse an oMLX `/models/status`-style payload into
+     * (loaded ids, alias map) — iOS `fetchModelsStatusDetails.parseItem`
+     * parity. Returns null when the payload has no usable model array
+     * (endpoint missing / unexpected shape), which callers treat as
+     * "endpointFound = false" and skip pre-checks.
+     *
+     * The alias map is bidirectional (id->alias and alias->id) across the
+     * three iOS sources: top-level `model_alias`/`alias`, `source_model_id`,
+     * and `settings.model_alias`. Loaded-id detection mirrors iOS: `loaded`
+     * bool, `_isOmlxLoaded` bool, non-empty `loaded_instances`, or
+     * `state`/`status` in {loaded, active, running}.
      */
-    private fun parseOmlxLoadedModelIds(jsonElement: com.google.gson.JsonElement?): Set<String> {
+    private fun parseModelsStatusSnapshot(jsonElement: com.google.gson.JsonElement?): Pair<Set<String>, Map<String, String>>? {
+        if (jsonElement == null) return null
         val loadedIds = mutableSetOf<String>()
-        if (jsonElement == null) return loadedIds
+        val aliases = mutableMapOf<String, String>()
         try {
-            if (jsonElement.isJsonObject) {
-                val rootObj = jsonElement.asJsonObject
-                val modelsArray = when {
-                    rootObj.has("models") && rootObj.get("models").isJsonArray -> rootObj.getAsJsonArray("models")
-                    rootObj.has("data") && rootObj.get("data").isJsonArray -> rootObj.getAsJsonArray("data")
-                    else -> null
-                }
-                if (modelsArray != null) {
-                    for (element in modelsArray) {
-                        if (element.isJsonObject) {
-                            val obj = element.asJsonObject
-                            val id = obj.get("id")?.asString
-                            val loaded = obj.get("loaded")?.asBoolean ?: false
-                            if (id != null && loaded) {
-                                loadedIds.add(id)
-                            }
-                        }
-                    }
-                } else {
-                    val id = rootObj.get("id")?.asString
-                    val loaded = rootObj.get("loaded")?.asBoolean ?: false
-                    if (id != null && loaded) {
-                        loadedIds.add(id)
+            val modelsArray: com.google.gson.JsonArray = when {
+                jsonElement.isJsonArray -> jsonElement.asJsonArray
+                jsonElement.isJsonObject -> {
+                    val rootObj = jsonElement.asJsonObject
+                    when {
+                        rootObj.has("models") && rootObj.get("models").isJsonArray -> rootObj.getAsJsonArray("models")
+                        rootObj.has("data") && rootObj.get("data").isJsonArray -> rootObj.getAsJsonArray("data")
+                        rootObj.has("loaded_models") && rootObj.get("loaded_models").isJsonArray -> rootObj.getAsJsonArray("loaded_models")
+                        rootObj.has("id") -> com.google.gson.JsonArray().apply { add(rootObj) }
+                        else -> null
                     }
                 }
-            } else if (jsonElement.isJsonArray) {
-                val array = jsonElement.asJsonArray
-                for (element in array) {
-                    if (element.isJsonObject) {
-                        val obj = element.asJsonObject
-                        val id = obj.get("id")?.asString
-                        val loaded = obj.get("loaded")?.asBoolean ?: false
-                        if (id != null && loaded) {
-                            loadedIds.add(id)
-                        }
-                    }
+                else -> null
+            } ?: return null
+
+            fun linkAlias(a: String?, id: String) {
+                if (!a.isNullOrBlank()) {
+                    aliases[a] = id
+                    aliases.putIfAbsent(id, a)
+                }
+            }
+
+            for (element in modelsArray) {
+                if (!element.isJsonObject) continue
+                val obj = element.asJsonObject
+                val id = obj.get("id")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?: obj.get("model")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?: obj.get("name")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?: continue
+                linkAlias(obj.get("model_alias")?.takeIf { it.isJsonPrimitive }?.asString, id)
+                linkAlias(obj.get("alias")?.takeIf { it.isJsonPrimitive }?.asString, id)
+                linkAlias(obj.get("source_model_id")?.takeIf { it.isJsonPrimitive }?.asString, id)
+                obj.get("settings")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("model_alias")?.takeIf { it.isJsonPrimitive }?.asString
+                    ?.let { linkAlias(it, id) }
+
+                val loadedInstances = obj.get("loaded_instances")
+                val hasInstances = loadedInstances != null && loadedInstances.isJsonArray &&
+                        loadedInstances.asJsonArray.size() > 0
+                val stateLoaded = listOf("loaded", "active", "running").contains(
+                    obj.get("state")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
+                ) || listOf("loaded", "active", "running").contains(
+                    obj.get("status")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase()
+                )
+                // iOS falls through empty loaded_instances to the state/status check.
+                val isLoaded = obj.get("loaded")?.takeIf { it.isJsonPrimitive }?.asBoolean
+                    ?: obj.get("_isOmlxLoaded")?.takeIf { it.isJsonPrimitive }?.asBoolean
+                    ?: (if (hasInstances) true else null)
+                    ?: stateLoaded
+
+                if (isLoaded) {
+                    loadedIds.add(id)
+                    obj.get("model_alias")?.takeIf { it.isJsonPrimitive }?.asString?.let { if (it.isNotBlank()) loadedIds.add(it) }
+                    obj.get("source_model_id")?.takeIf { it.isJsonPrimitive }?.asString?.let { if (it.isNotBlank()) loadedIds.add(it) }
                 }
             }
         } catch (e: Exception) {
-            // Ignore parse errors
+            // Ignore parse errors; treat whatever was collected so far as truth
         }
-        return loadedIds
+        return loadedIds to aliases
     }
 
     /**
@@ -842,17 +895,27 @@ open class ChatRepository(
                 lastKnownModels = rawModels
 
                 val models = if (isOmlxBackend) {
-                    val loadedIds = try {
+                    val (loadedIds, aliases) = try {
                         val statusResponse = apiService.getModelsStatus()
                         if (statusResponse.isSuccessful) {
-                            parseOmlxLoadedModelIds(statusResponse.body())
-                        } else emptySet()
+                            parseModelsStatusSnapshot(statusResponse.body())
+                                ?: (emptySet<String>() to emptyMap<String, String>())
+                        } else {
+                            emptySet<String>() to emptyMap<String, String>()
+                        }
                     } catch (e: Exception) {
-                        emptySet()
+                        emptySet<String>() to emptyMap<String, String>()
                     }
+                    // Phase 6.1: keep the alias map for ladder retries + settings lookups
+                    // (iOS `HomeAIClient.aliasMap` parity).
+                    modelAliasMap.clear()
+                    modelAliasMap.putAll(aliases)
 
                     rawModels.map { model ->
-                        model.copy(_isOmlxLoaded = loadedIds.contains(model.id))
+                        model.copy(
+                            _isOmlxLoaded = loadedIds.contains(model.id) ||
+                                    modelAliasMap[model.id]?.let { loadedIds.contains(it) } == true
+                        )
                     }
                 } else {
                     rawModels
@@ -873,20 +936,46 @@ open class ChatRepository(
         }
     }
 
+    /**
+     * Phase 6.1 (iOS `HomeAIClient.loadModel` parity): oMLX loads go through
+     * the endpoint ladder with model-alias retry; a status pre-check skips
+     * the request when the model is already loaded. The LM Studio backend
+     * keeps its original single endpoint (Phase 6.5).
+     */
     suspend fun loadModel(modelId: String): NetworkResult<Unit> = withContext(Dispatchers.IO) {
         try {
-            val response = if (isOmlxBackend) {
-                apiService.loadModelOmlx(modelId)
-            } else {
-                apiService.loadModelLmStudio(ModelLoadRequest(modelId))
+            if (!isOmlxBackend) {
+                val response = apiService.loadModelLmStudio(ModelLoadRequest(modelId))
+                return@withContext if (response.isSuccessful) {
+                    NetworkResult.Success(Unit)
+                } else {
+                    NetworkResult.Error(parseErrorMessage(response.errorBody()?.string(), response.code()))
+                }
             }
-            if (response.isSuccessful) {
+
+            // iOS pre-check: skip the request when the server reports loaded.
+            val status = fetchModelsStatusSnapshotSafe()
+            if (status != null &&
+                (status.contains(modelId) || modelAliasMap[modelId]?.let { status.contains(it) } == true)
+            ) {
+                return@withContext NetworkResult.Success(Unit)
+            }
+
+            var failure = executeModelActionLadder(modelId, "load", LOAD_ACTION_TIMEOUT_MS)
+            if (failure != null && (failure.code == 404 || failure.code == 405)) {
+                val mapped = modelAliasMap[modelId]
+                if (mapped != null && mapped != modelId) {
+                    // iOS: retry once against the alias-mapped target id.
+                    failure = executeModelActionLadder(mapped, "load", LOAD_ACTION_TIMEOUT_MS)
+                }
+            }
+            if (failure == null) {
                 NetworkResult.Success(Unit)
             } else {
-                val errorBodyStr = response.errorBody()?.string()
-                val parsedErrorMsg = parseErrorMessage(errorBodyStr, response.code())
-                NetworkResult.Error(parsedErrorMsg)
+                NetworkResult.Error(parseErrorMessage(failure.errorBody, failure.code))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             NetworkResult.Error("Error loading model: ${e.localizedMessage}")
         }
@@ -949,44 +1038,360 @@ open class ChatRepository(
         return "Failed to load model: $cleanMsg"
     }
 
+    /**
+     * Phase 6.1 (iOS `HomeAIClient.unloadModel` parity): ladder + alias
+     * retry; the status pre-check skips the request when the model is
+     * already unloaded, and HTTP 400 is treated as already-unloaded
+     * (graceful success). LM Studio keeps its single endpoint (6.5).
+     */
     suspend fun unloadModel(instanceId: String): NetworkResult<Unit> = withContext(Dispatchers.IO) {
         try {
-            val response = if (isOmlxBackend) {
-                apiService.unloadModelOmlx(instanceId)
-            } else {
-                apiService.unloadModelLmStudio(ModelUnloadRequest(instanceId))
+            if (!isOmlxBackend) {
+                val response = apiService.unloadModelLmStudio(ModelUnloadRequest(instanceId))
+                return@withContext if (response.isSuccessful) {
+                    NetworkResult.Success(Unit)
+                } else {
+                    NetworkResult.Error("Failed to unload model: ${response.code()}")
+                }
             }
-            if (response.isSuccessful) {
-                NetworkResult.Success(Unit)
-            } else {
-                NetworkResult.Error("Failed to unload model: ${response.code()}")
+
+            // iOS pre-check: skip when the server reports already unloaded.
+            val status = fetchModelsStatusSnapshotSafe()
+            if (status != null) {
+                val isLoaded = status.contains(instanceId) ||
+                        modelAliasMap[instanceId]?.let { status.contains(it) } == true
+                if (!isLoaded) return@withContext NetworkResult.Success(Unit)
             }
+
+            var failure = executeModelActionLadder(instanceId, "unload", UNLOAD_ACTION_TIMEOUT_MS)
+            if (failure != null && (failure.code == 404 || failure.code == 405)) {
+                val mapped = modelAliasMap[instanceId]
+                if (mapped != null && mapped != instanceId) {
+                    failure = executeModelActionLadder(mapped, "unload", UNLOAD_ACTION_TIMEOUT_MS)
+                }
+            }
+            when {
+                failure == null -> NetworkResult.Success(Unit)
+                // iOS: HTTP 400 on unload = already unloaded; handled gracefully.
+                failure.code == 400 -> NetworkResult.Success(Unit)
+                else -> NetworkResult.Error(parseErrorMessage(failure.errorBody, failure.code))
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             NetworkResult.Error("Error unloading model: ${e.localizedMessage}")
         }
     }
 
+    /**
+     * Phase 6.1 (iOS `HomeAIClient.deleteModel` parity): DELETE ladder with
+     * seven fallback variants (oMLX `admin/api/hf/models` first). LM Studio
+     * keeps the plain `v1/models/{id}` delete (6.5).
+     */
     suspend fun deleteModel(modelId: String): NetworkResult<Unit> = withContext(Dispatchers.IO) {
         try {
-            val response = if (isOmlxBackend) {
-                apiService.deleteModelOmlx(modelId)
-            } else {
-                apiService.deleteModel(modelId)
+            if (!isOmlxBackend) {
+                val response = apiService.deleteModel(modelId)
+                return@withContext if (response.isSuccessful) {
+                    NetworkResult.Success(Unit)
+                } else {
+                    NetworkResult.Error("Failed to delete model: ${response.code()}")
+                }
             }
-            if (response.isSuccessful) {
+            val failure = executeDeleteLadder(modelId)
+            if (failure == null) {
                 NetworkResult.Success(Unit)
             } else {
-                NetworkResult.Error("Failed to delete model: ${response.code()}")
+                NetworkResult.Error(parseErrorMessage(failure.errorBody, failure.code))
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             NetworkResult.Error("Error deleting model: ${e.localizedMessage}")
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Phase 6.1: endpoint ladders (iOS HomeAIClient parity)
+    // ---------------------------------------------------------------------
+
+    /** A failed ladder run: the primary endpoint's HTTP code + error body. */
+    private data class LadderFailure(val code: Int, val errorBody: String?)
+
+    /**
+     * iOS `executeModelAction` parity: POST `v1/models/{id}/{action}` with a
+     * `{"model": id}` body; on 404/405 walk the four fallback variants in
+     * iOS order. Returns null on success, otherwise the primary failure.
+     * Primary network/timeout errors propagate; fallback errors are
+     * swallowed (iOS `try?` on fallbacks).
+     */
+    private suspend fun executeModelActionLadder(
+        targetId: String,
+        action: String,
+        timeoutMs: Long
+    ): LadderFailure? {
+        val encodedId = encodeModelPath(targetId)
+        val body = ModelLoadRequest(targetId)
+
+        val primary = withCallTimeout(timeoutMs) {
+            if (action == "load") apiService.loadModelV1Path(encodedId, body)
+            else apiService.unloadModelV1Path(encodedId, body)
+        }
+        if (primary.isSuccessful) return null
+
+        if (primary.code() == 404 || primary.code() == 405) {
+            val fallbacks: List<suspend () -> retrofit2.Response<Unit>> = if (action == "load") listOf(
+                { withCallTimeout(timeoutMs) { apiService.loadModelV1Action(body) } },
+                { withCallTimeout(timeoutMs) { apiService.loadModelApiV1Action(body) } },
+                { withCallTimeout(timeoutMs) { apiService.loadModelOmlx(encodedId) } },
+                { withCallTimeout(timeoutMs) { apiService.loadModelApiPath(encodedId, body) } }
+            ) else listOf(
+                { withCallTimeout(timeoutMs) { apiService.unloadModelV1Action(body) } },
+                { withCallTimeout(timeoutMs) { apiService.unloadModelApiV1Action(body) } },
+                { withCallTimeout(timeoutMs) { apiService.unloadModelOmlx(encodedId) } },
+                { withCallTimeout(timeoutMs) { apiService.unloadModelApiPath(encodedId, body) } }
+            )
+            for (fallback in fallbacks) {
+                val succeeded = try {
+                    fallback().isSuccessful
+                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                    false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    false // iOS ignores fallback failures
+                }
+                if (succeeded) return null
+            }
+        }
+        return LadderFailure(primary.code(), safeErrorBody(primary))
+    }
+
+    /** iOS `deleteModel` parity: primary DELETE + seven fallback variants. */
+    private suspend fun executeDeleteLadder(modelId: String): LadderFailure? {
+        val encodedId = encodeModelPath(modelId)
+        // iOS shortName = path segment after the last "/".
+        val shortName = encodeModelPath(modelId.substringAfterLast('/'))
+
+        val primary = withCallTimeout(DELETE_ACTION_TIMEOUT_MS) { apiService.deleteModel(encodedId) }
+        if (primary.isSuccessful) return null
+
+        if (primary.code() == 404 || primary.code() == 405) {
+            val fallbacks: List<suspend () -> retrofit2.Response<Unit>> = listOf(
+                { withCallTimeout(DELETE_ACTION_TIMEOUT_MS) { apiService.deleteModelHf(shortName) } },
+                { withCallTimeout(DELETE_ACTION_TIMEOUT_MS) { apiService.deleteModelHf(encodedId) } },
+                { withCallTimeout(DELETE_ACTION_TIMEOUT_MS) { apiService.deleteModelOmlx(encodedId) } },
+                { withCallTimeout(DELETE_ACTION_TIMEOUT_MS) { apiService.deleteModelOmlx(shortName) } },
+                { withCallTimeout(DELETE_ACTION_TIMEOUT_MS) { apiService.deleteModelV1Delete(encodedId) } },
+                { withCallTimeout(DELETE_ACTION_TIMEOUT_MS) { apiService.deleteModelV1DeleteAction() } },
+                { withCallTimeout(DELETE_ACTION_TIMEOUT_MS) { apiService.deleteModelApiV1(encodedId) } }
+            )
+            for (fallback in fallbacks) {
+                val succeeded = try {
+                    fallback().isSuccessful
+                } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                    false
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    false // iOS ignores fallback failures
+                }
+                if (succeeded) return null
+            }
+        }
+        return LadderFailure(primary.code(), safeErrorBody(primary))
+    }
+
+    /**
+     * Percent-encodes each "/"-separated path segment. iOS
+     * `addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)` keeps
+     * "/" unencoded and leaves the sub-delims/unreserved set literal, so
+     * model ids like "org/model-name" survive; spaces and other specials
+     * become %XX (with + folded back to %20).
+     */
+    private fun encodeModelPath(modelId: String): String =
+        modelId.split("/").joinToString("/") { segment ->
+            java.net.URLEncoder.encode(segment, "UTF-8")
+                .replace("+", "%20")
+                // Restore iOS urlPathAllowed literal chars URLEncoder escaped.
+                .replace("%7E", "~").replace("%21", "!").replace("%24", "$")
+                .replace("%26", "&").replace("%27", "'").replace("%28", "(")
+                .replace("%29", ")").replace("%2C", ",").replace("%3B", ";")
+                .replace("%3D", "=").replace("%3A", ":").replace("%40", "@")
+        }
+
+    /** Phase 6.1 pre-check helper: loaded-id set, or null if status unavailable. */
+    private suspend fun fetchModelsStatusSnapshotSafe(): Set<String>? = try {
+        val response = apiService.getModelsStatus()
+        if (response.isSuccessful) parseModelsStatusSnapshot(response.body())?.first else null
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun safeErrorBody(response: retrofit2.Response<*>): String? = try {
+        response.errorBody()?.string()
+    } catch (e: Exception) {
+        null
+    }
+
+    /** Per-call timeout wrapper mirroring iOS `timeoutInterval` values. */
+    private suspend fun <T> withCallTimeout(timeoutMs: Long, block: suspend () -> T): T =
+        try {
+            kotlinx.coroutines.withTimeout(timeoutMs) { block() }
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            throw IOException("Server did not respond within ${timeoutMs}ms")
+        }
+
+    // ---------------------------------------------------------------------
+    // Phase 6.2/6.3: oMLX per-model settings + profiles
+    // ---------------------------------------------------------------------
+
+    /**
+     * Outcome of a settings save. [serverConfirmed] is false when the server
+     * PUT failed but the settings were still cached locally (iOS keeps the
+     * local cache authoritative in that case and shows a warning-styled
+     * success message).
+     */
+    data class ModelSettingsSaveResult(val settings: OmlxModelSettings, val serverConfirmed: Boolean)
+
+    /**
+     * Phase 6.2 (iOS `updateModelSettings` parity): PUT the settings, retry
+     * once with the original id on 404, and cache the decoded settings
+     * under BOTH the requested id and the alias target (iOS dual-key
+     * cache). Local caching happens even when the server call fails.
+     */
+    suspend fun updateModelSettings(
+        modelId: String,
+        settings: OmlxModelSettings
+    ): ModelSettingsSaveResult = withContext(Dispatchers.IO) {
+        val targetId = modelAliasMap[modelId] ?: modelId
+        // `active_profile_name` is client-side badge state; the oMLX settings
+        // schema rejects it as an extra input (HTTP 422), so strip it from the
+        // wire payload while keeping it in the local cache.
+        val wireSettings = settings.copy(activeProfileName = null)
+        try {
+            val response = withCallTimeout(MODEL_SETTINGS_TIMEOUT_MS) {
+                apiService.updateModelSettings(encodeModelPath(targetId), wireSettings)
+            }
+            if (response.isSuccessful) {
+                // The server never echoes active_profile_name back; preserve it.
+                val updated = (response.body()?.settings ?: settings)
+                    .copy(activeProfileName = settings.activeProfileName)
+                cacheModelSettings(modelId, targetId, updated)
+                return@withContext ModelSettingsSaveResult(updated, serverConfirmed = true)
+            }
+            if (response.code() == 404 && targetId != modelId) {
+                val altResponse = withCallTimeout(MODEL_SETTINGS_TIMEOUT_MS) {
+                    apiService.updateModelSettings(encodeModelPath(modelId), wireSettings)
+                }
+                if (altResponse.isSuccessful) {
+                    val updated = (altResponse.body()?.settings ?: settings)
+                        .copy(activeProfileName = settings.activeProfileName)
+                    preferencesManager.saveModelSettings(modelId, updated)
+                    return@withContext ModelSettingsSaveResult(updated, serverConfirmed = true)
+                }
+            }
+            // iOS: server PUT failed → local cache still wins.
+            preferencesManager.saveModelSettings(modelId, settings)
+            ModelSettingsSaveResult(settings, serverConfirmed = false)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Network failure: still cache locally (iOS parity).
+            preferencesManager.saveModelSettings(modelId, settings)
+            ModelSettingsSaveResult(settings, serverConfirmed = false)
+        }
+    }
+
+    /**
+     * Phase 6.3 (iOS `fetchModelProfiles` parity): GET the profiles list.
+     * Non-2xx responses yield an empty list — profiles are best-effort and
+     * must never break the settings sheet.
+     */
+    suspend fun fetchModelProfiles(modelId: String): List<OmlxProfile> = withContext(Dispatchers.IO) {
+        val targetId = modelAliasMap[modelId] ?: modelId
+        try {
+            val response = withCallTimeout(MODEL_PROFILES_TIMEOUT_MS) {
+                apiService.fetchModelProfiles(encodeModelPath(targetId))
+            }
+            if (!response.isSuccessful) return@withContext emptyList()
+            response.body()?.profiles ?: emptyList()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** Phase 6.3 (iOS `applyModelProfile` parity): POST profile apply. */
+    suspend fun applyModelProfile(modelId: String, profileName: String): NetworkResult<OmlxModelSettings> =
+        withContext(Dispatchers.IO) {
+            val targetId = modelAliasMap[modelId] ?: modelId
+            try {
+                val response = withCallTimeout(MODEL_SETTINGS_TIMEOUT_MS) {
+                    apiService.applyModelProfile(encodeModelPath(targetId), encodeModelPath(profileName))
+                }
+                if (!response.isSuccessful) {
+                    return@withContext NetworkResult.Error("Server returned code ${response.code()}")
+                }
+                val updated = response.body()?.settings
+                if (updated != null) {
+                    cacheModelSettings(modelId, targetId, updated)
+                    NetworkResult.Success(updated)
+                } else {
+                    // iOS: no settings in the body → fall back to cached settings.
+                    val cached = preferencesManager.getModelSettings(modelId)
+                    if (cached != null) {
+                        NetworkResult.Success(cached)
+                    } else {
+                        NetworkResult.Error("Profile applied but the server returned no settings")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                NetworkResult.Error("Error applying profile: ${e.localizedMessage}")
+            }
+        }
+
+    /** Phase 6.2 (iOS `resetModelSettings` parity): POST settings reset. */
+    suspend fun resetModelSettings(modelId: String): NetworkResult<OmlxModelSettings> =
+        withContext(Dispatchers.IO) {
+            val targetId = modelAliasMap[modelId] ?: modelId
+            try {
+                val response = withCallTimeout(MODEL_SETTINGS_TIMEOUT_MS) {
+                    apiService.resetModelSettings(encodeModelPath(targetId))
+                }
+                if (!response.isSuccessful) {
+                    return@withContext NetworkResult.Error("Server returned code ${response.code()}")
+                }
+                val updated = response.body()?.settings ?: OmlxModelSettings(modelAlias = modelId)
+                cacheModelSettings(modelId, targetId, updated)
+                NetworkResult.Success(updated)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                NetworkResult.Error("Error resetting settings: ${e.localizedMessage}")
+            }
+        }
+
+    /** iOS dual-key cache: save under both the requested id and alias target. */
+    private fun cacheModelSettings(modelId: String, targetId: String, settings: OmlxModelSettings) {
+        preferencesManager.saveModelSettings(modelId, settings)
+        if (targetId != modelId) preferencesManager.saveModelSettings(targetId, settings)
     }
 
 
     companion object {
         /** How often the in-flight partial assistant text is persisted to Room (Phase 2.2). */
         const val PARTIAL_PERSIST_INTERVAL_MS = 500L
+
+        /** Phase 6.1/6.2: per-call timeouts mirroring iOS `timeoutInterval`s. */
+        const val LOAD_ACTION_TIMEOUT_MS = 60_000L
+        const val UNLOAD_ACTION_TIMEOUT_MS = 30_000L
+        const val DELETE_ACTION_TIMEOUT_MS = 30_000L
+        const val MODEL_SETTINGS_TIMEOUT_MS = 15_000L
+        const val MODEL_PROFILES_TIMEOUT_MS = 10_000L
 
         /** Phase 4.4: iOS parity — trash retention before auto-purge. */
         const val PURGE_AFTER_MS = 30L * 24 * 60 * 60 * 1000

@@ -8,6 +8,7 @@ import es.zombielawng.nom.homeandi.data.local.HostPresetEntity
 import es.zombielawng.nom.homeandi.data.local.PromptPresetEntity
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.ModelData
+import es.zombielawng.nom.homeandi.data.remote.OmlxProfile
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
 import es.zombielawng.nom.homeandi.data.repository.PresetsRepository
 import es.zombielawng.nom.homeandi.ui.components.ConnectionState
@@ -45,7 +46,21 @@ data class SettingsUiState(
     val promptPresets: List<PromptPresetEntity> = emptyList(),
     val activePromptPresetId: String = BuiltinPromptPresets.DEFAULT_ID,
     /** Phase 5.4: transient "Saved" banner for prompt-library edits (2 s). */
-    val promptSaveMessage: String? = null
+    val promptSaveMessage: String? = null,
+    /** Phase 6.4: model-list search filter (field shown when >3 models). */
+    val modelSearchQuery: String = "",
+    /** Phase 6.2: model being configured in the settings sheet (null = closed). */
+    val configuringModel: ModelData? = null,
+    /** Phase 6.2: sheet form state, seeded from the local settings cache. */
+    val settingsForm: ModelSettingsForm = ModelSettingsForm(),
+    val isModelSettingsSaving: Boolean = false,
+    val isModelSettingsResetting: Boolean = false,
+    val modelSettingsMessage: String? = null,
+    val modelSettingsError: String? = null,
+    /** Phase 6.3: server-side profiles for the configured model. */
+    val modelProfiles: List<OmlxProfile> = emptyList(),
+    val isLoadingModelProfiles: Boolean = false,
+    val applyingProfileName: String? = null
 ) {
     /** Phase 5.1: iOS `isDefault`-style Active badge, derived from host+port match. */
     fun isActiveHostPreset(preset: HostPresetEntity): Boolean =
@@ -481,6 +496,158 @@ class SettingsViewModel(
                 else -> {
                     _uiState.update { it.copy(isModelActionLoading = false, modelActionMessage = null) }
                 }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Phase 6.2/6.3: per-model settings sheet + profiles
+    // ---------------------------------------------------------------------
+
+    /** Phase 6.4: model-list search filter (Settings + chat picker). */
+    fun updateModelSearchQuery(query: String) {
+        _uiState.update { it.copy(modelSearchQuery = query) }
+    }
+
+    /** Opens the settings sheet, seeding the form from the local cache (iOS `.task` parity). */
+    fun openModelSettings(model: ModelData) {
+        val cached = preferencesManager.getModelSettings(model.id)
+        _uiState.update {
+            it.copy(
+                configuringModel = model,
+                settingsForm = ModelSettingsForm.fromSettings(cached),
+                modelProfiles = emptyList(),
+                modelSettingsMessage = null,
+                modelSettingsError = null,
+                applyingProfileName = null
+            )
+        }
+        loadModelProfiles()
+    }
+
+    fun closeModelSettings() {
+        _uiState.update {
+            it.copy(
+                configuringModel = null,
+                modelSettingsMessage = null,
+                modelSettingsError = null,
+                modelProfiles = emptyList()
+            )
+        }
+    }
+
+    fun updateSettingsForm(transform: (ModelSettingsForm) -> ModelSettingsForm) {
+        _uiState.update { it.copy(settingsForm = transform(it.settingsForm)) }
+    }
+
+    fun clearModelSettingsMessage() {
+        _uiState.update { it.copy(modelSettingsMessage = null, modelSettingsError = null) }
+    }
+
+    /**
+     * Phase 6.2 (iOS `saveSettings` parity): the repository caches locally
+     * even when the server PUT fails; the message then warns instead of
+     * confirming ("Settings updated locally").
+     */
+    fun saveModelSettings() {
+        val model = _uiState.value.configuringModel ?: return
+        val settings = _uiState.value.settingsForm.toSettings()
+        val displayName = model.displayName ?: model.id
+        _uiState.update { it.copy(isModelSettingsSaving = true, modelSettingsMessage = null, modelSettingsError = null) }
+        viewModelScope.launch {
+            val result = repository.updateModelSettings(model.id, settings)
+            _uiState.update {
+                it.copy(
+                    isModelSettingsSaving = false,
+                    settingsForm = ModelSettingsForm.fromSettings(result.settings),
+                    modelSettingsMessage = if (result.serverConfirmed) {
+                        "Settings saved for $displayName"
+                    } else {
+                        "Settings updated locally (server unreachable)"
+                    }
+                )
+            }
+        }
+    }
+
+    /** Phase 6.2 (iOS `resetSettings` parity): server reset with local-defaults fallback. */
+    fun resetModelSettings() {
+        val model = _uiState.value.configuringModel ?: return
+        _uiState.update { it.copy(isModelSettingsResetting = true, modelSettingsMessage = null, modelSettingsError = null) }
+        viewModelScope.launch {
+            when (val result = repository.resetModelSettings(model.id)) {
+                is NetworkResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isModelSettingsResetting = false,
+                            settingsForm = ModelSettingsForm.fromSettings(result.data),
+                            modelSettingsMessage = "Model settings reset to defaults"
+                        )
+                    }
+                }
+                is NetworkResult.Error -> {
+                    // iOS fallback: reset to local defaults (alias=id, 0.7/1.0/40).
+                    val defaultsForm = ModelSettingsForm.resetDefaults(model.id)
+                    preferencesManager.saveModelSettings(model.id, defaultsForm.toSettings())
+                    _uiState.update {
+                        it.copy(
+                            isModelSettingsResetting = false,
+                            settingsForm = defaultsForm,
+                            modelSettingsMessage = "Model settings reset locally"
+                        )
+                    }
+                }
+                else -> _uiState.update { it.copy(isModelSettingsResetting = false) }
+            }
+        }
+    }
+
+    /** Phase 6.3 (iOS `loadProfiles` parity): best-effort; failures show an empty list. */
+    fun loadModelProfiles() {
+        val model = _uiState.value.configuringModel ?: return
+        _uiState.update { it.copy(isLoadingModelProfiles = true) }
+        viewModelScope.launch {
+            val profiles = repository.fetchModelProfiles(model.id)
+            _uiState.update { it.copy(modelProfiles = profiles, isLoadingModelProfiles = false) }
+        }
+    }
+
+    /** Phase 6.3 (iOS `applyProfile` parity): with local-settings fallback. */
+    fun applyModelProfile(profile: OmlxProfile) {
+        val model = _uiState.value.configuringModel ?: return
+        _uiState.update { it.copy(applyingProfileName = profile.name, modelSettingsMessage = null, modelSettingsError = null) }
+        viewModelScope.launch {
+            when (val result = repository.applyModelProfile(model.id, profile.name)) {
+                is NetworkResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            applyingProfileName = null,
+                            settingsForm = ModelSettingsForm.fromSettings(result.data)
+                                .copy(activeProfileName = profile.name),
+                            modelSettingsMessage = "Profile '${profile.displayName ?: profile.name}' applied!"
+                        )
+                    }
+                }
+                is NetworkResult.Error -> {
+                    // iOS fallback: apply the profile's embedded settings locally.
+                    val profileSettings = profile.settings
+                    if (profileSettings != null) {
+                        val local = profileSettings.copy(activeProfileName = profile.name)
+                        preferencesManager.saveModelSettings(model.id, local)
+                        _uiState.update {
+                            it.copy(
+                                applyingProfileName = null,
+                                settingsForm = ModelSettingsForm.fromSettings(local),
+                                modelSettingsMessage = "Profile settings applied locally"
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(applyingProfileName = null, modelSettingsError = "Failed to apply profile: ${result.message}")
+                        }
+                    }
+                }
+                else -> _uiState.update { it.copy(applyingProfileName = null) }
             }
         }
     }

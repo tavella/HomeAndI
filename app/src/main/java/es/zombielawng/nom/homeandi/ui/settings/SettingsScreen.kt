@@ -619,11 +619,26 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(text = "Model Management", style = MaterialTheme.typography.titleMedium)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(text = "Model Management", style = MaterialTheme.typography.titleMedium)
+                    if (state.availableModels.isNotEmpty()) {
+                        // Phase 6.4: iOS "N discovered • M in memory" header subtitle.
+                        Text(
+                            text = "${state.availableModels.size} discovered • " +
+                                    "${state.availableModels.count { it.isLoaded }} in memory",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    }
+                }
                 if (state.connectionState is ConnectionState.Testing) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 } else {
-                    TextButton(onClick = { viewModel.fetchModels() }) {
+                    TextButton(
+                        onClick = { viewModel.fetchModels() },
+                        // Phase 6.4: global action lock while a load/unload/delete runs.
+                        enabled = !state.isModelActionLoading
+                    ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Fetch Models", style = MaterialTheme.typography.labelLarge)
@@ -633,25 +648,53 @@ fun SettingsScreen(
 
             // Server Model Management
             if (state.availableModels.isNotEmpty()) {
+                // Phase 6.4: search filter (iOS parity — field only when >3 models).
+                val modelQuery = state.modelSearchQuery.trim().lowercase()
+                val visibleModels = if (modelQuery.isEmpty()) {
+                    state.availableModels
+                } else {
+                    state.availableModels.filter {
+                        (it.displayName ?: it.id).lowercase().contains(modelQuery) ||
+                                it.id.lowercase().contains(modelQuery)
+                    }
+                }
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
+                        if (state.availableModels.size > 3) {
+                            OutlinedTextField(
+                                value = state.modelSearchQuery,
+                                onValueChange = { viewModel.updateModelSearchQuery(it) },
+                                placeholder = { Text("Search models...", style = MaterialTheme.typography.labelMedium) },
+                                singleLine = true,
+                                trailingIcon = {
+                                    if (state.modelSearchQuery.isNotEmpty()) {
+                                        IconButton(onClick = { viewModel.updateModelSearchQuery("") }) {
+                                            Icon(Icons.Rounded.Close, contentDescription = "Clear search")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                            )
+                        }
+
                         // Header
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Model ID", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(2f))
-                            Text("Status", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-                            Text("Action", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1.2f))
-                            Text("Delete", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(0.8f))
+                            Text("Model ID", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1.6f))
+                            Text("Status", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(0.9f))
+                            Text("Action", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1.1f))
+                            Text("Config", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(0.7f))
+                            Text("Delete", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(0.7f))
                         }
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-                        state.availableModels.forEach { model ->
+                        visibleModels.forEach { model ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -662,7 +705,10 @@ fun SettingsScreen(
                                 Text(
                                     text = model.displayName ?: model.id,
                                     style = MaterialTheme.typography.bodySmall,
-                                    modifier = Modifier.weight(2f),
+                                    modifier = Modifier
+                                        .weight(1.6f)
+                                        // Phase 6.2: tapping the row opens the settings sheet.
+                                        .clickable { viewModel.openModelSettings(model) },
                                     maxLines = 1
                                 )
                                 
@@ -671,10 +717,10 @@ fun SettingsScreen(
                                     text = if (isLoaded) "LOADED" else "Idle",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (isLoaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(0.9f)
                                 )
 
-                                Box(modifier = Modifier.weight(1.2f)) {
+                                Box(modifier = Modifier.weight(1.1f)) {
                                     if (isLoaded) {
                                         val instanceId = model.loadedInstances?.firstOrNull()?.id ?: model.id
                                         TextButton(
@@ -695,9 +741,22 @@ fun SettingsScreen(
                                     }
                                 }
 
+                                // Phase 6.2: settings sheet entry point.
+                                IconButton(
+                                    onClick = { viewModel.openModelSettings(model) },
+                                    modifier = Modifier.weight(0.7f),
+                                    enabled = !state.isModelActionLoading
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Tune,
+                                        contentDescription = "Configure ${model.displayName ?: model.id}",
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+
                                 IconButton(
                                     onClick = { modelToDelete = model.id },
-                                    modifier = Modifier.weight(0.8f),
+                                    modifier = Modifier.weight(0.7f),
                                     enabled = !state.isModelActionLoading
                                 ) {
                                     Icon(
@@ -713,14 +772,7 @@ fun SettingsScreen(
             }
 
             val connectionState = state.connectionState
-            if (state.availableModels.isNotEmpty()) {
-                Text(
-                    text = "✓ Discovered ${state.availableModels.size} models from server",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-            } else if (connectionState is ConnectionState.Error) {
+            if (state.availableModels.isEmpty() && connectionState is ConnectionState.Error) {
                 Text(
                     text = "⚠️ Error: ${connectionState.message}",
                     style = MaterialTheme.typography.labelSmall,
@@ -1225,6 +1277,11 @@ fun SettingsScreen(
                 }
             }
         )
+    }
+
+    // Phase 6.2: per-model settings sheet (Profiles / Basic / Advanced tabs).
+    if (state.configuringModel != null) {
+        ModelSettingsSheet(viewModel = viewModel)
     }
 }
 

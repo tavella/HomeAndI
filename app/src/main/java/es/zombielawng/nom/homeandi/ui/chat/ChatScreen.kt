@@ -1121,11 +1121,39 @@ fun ModelSelectionDialog(
     val loaded = availableModels.filter { it.isLoaded }
     val unloaded = availableModels.filter { !it.isLoaded }
 
+    // Phase 6.4: iOS ModelPickerSheet parity — discovered/in-memory header +
+    // search field when more than three models are present.
+    var searchQuery by remember { mutableStateOf("") }
+    val query = searchQuery.trim().lowercase()
+    val visibleLoaded = if (query.isEmpty()) loaded else loaded.filter {
+        (it.displayName ?: it.id).lowercase().contains(query) || it.id.lowercase().contains(query)
+    }
+    val visibleUnloaded = if (query.isEmpty()) unloaded else unloaded.filter {
+        (it.displayName ?: it.id).lowercase().contains(query) || it.id.lowercase().contains(query)
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "${availableModels.size} discovered • ${loaded.size} in memory",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.padding(bottom = 8.dp)
+                )
+
+                if (availableModels.size > 3) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search models...", style = MaterialTheme.typography.labelMedium) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                    )
+                }
+
                 if (isModelActionLoading) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     Spacer(modifier = Modifier.height(8.dp))
@@ -1137,7 +1165,7 @@ fun ModelSelectionDialog(
                         .heightIn(max = 400.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (loaded.isNotEmpty()) {
+                    if (visibleLoaded.isNotEmpty()) {
                         item {
                             Text(
                                 text = "Loaded Models (Active)",
@@ -1146,7 +1174,7 @@ fun ModelSelectionDialog(
                                 modifier = Modifier.padding(vertical = 4.dp)
                             )
                         }
-                        items(loaded, key = { "loaded_${it.id}" }) { model ->
+                        items(visibleLoaded, key = { "loaded_${it.id}" }) { model ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
@@ -1190,7 +1218,7 @@ fun ModelSelectionDialog(
                         }
                     }
 
-                    if (unloaded.isNotEmpty()) {
+                    if (visibleUnloaded.isNotEmpty()) {
                         item {
                             Text(
                                 text = "Unloaded Models (Available)",
@@ -1199,7 +1227,7 @@ fun ModelSelectionDialog(
                                 modifier = Modifier.padding(vertical = 4.dp)
                             )
                         }
-                        items(unloaded, key = { "unloaded_${it.id}" }) { model ->
+                        items(visibleUnloaded, key = { "unloaded_${it.id}" }) { model ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically
@@ -1242,10 +1270,11 @@ fun ModelSelectionDialog(
                         }
                     }
 
-                    if (loaded.isEmpty() && unloaded.isEmpty()) {
+                    if (visibleLoaded.isEmpty() && visibleUnloaded.isEmpty()) {
                         item {
                             Text(
-                                text = "No local models found on the server.",
+                                text = if (query.isEmpty()) "No local models found on the server."
+                                else "No models match \"$searchQuery\".",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.outline,
                                 modifier = Modifier.padding(vertical = 4.dp)
