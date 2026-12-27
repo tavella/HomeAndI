@@ -17,8 +17,11 @@ android {
         applicationId = "es.zombielawng.nom.homeandi"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+        // Play data-safety declaration: Local-first architecture (Room database, Keystore-backed secrets),
+        // LAN networking only (user-configured oMLX server endpoints), no third-party analytics or ads,
+        // no data collection or sharing with developer. All processing happens on-device or on user's LAN.
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
