@@ -212,23 +212,32 @@ fun ChatBubble(
                         // (<think>/<thought> blocks are stripped — iOS parity)
                         val displayContent = if (isUser) message.content else stripThinkingTags(message.content)
                         if (displayContent.isNotBlank()) {
-                            // Phase 9.1: Parse into blocks for code block cards vs text
-                            val blocks = remember(displayContent) { parseMarkdownBlocks(displayContent) }
-                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                for (block in blocks) {
-                                    when (block) {
-                                        is MarkdownBlock.CodeBlock -> {
-                                            CodeBlockCard(
-                                                language = block.language,
-                                                code = block.code
-                                            )
-                                        }
-                                        is MarkdownBlock.TextBlock -> {
-                                            MarkdownRenderer(
-                                                markdown = block.text,
-                                                textColor = contentColor,
-                                                isStreaming = isStreaming
-                                            )
+                            // Phase 9.2: User message collapse for long messages (iOS parity)
+                            if (isUser) {
+                                UserMessageContent(
+                                    content = displayContent,
+                                    contentColor = contentColor,
+                                    isStreaming = isStreaming
+                                )
+                            } else {
+                                // Phase 9.1: Parse into blocks for code block cards vs text
+                                val blocks = remember(displayContent) { parseMarkdownBlocks(displayContent) }
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    for (block in blocks) {
+                                        when (block) {
+                                            is MarkdownBlock.CodeBlock -> {
+                                                CodeBlockCard(
+                                                    language = block.language,
+                                                    code = block.code
+                                                )
+                                            }
+                                            is MarkdownBlock.TextBlock -> {
+                                                MarkdownRenderer(
+                                                    markdown = block.text,
+                                                    textColor = contentColor,
+                                                    isStreaming = isStreaming
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -508,6 +517,73 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
                 i++
             }
         }
+    }
+}
+
+/**
+ * Phase 9.2: User message content with collapse for long messages (iOS MarkdownContentView parity).
+ *
+ * Shows preview when message is long (>1500 chars or >25 lines), with "Show Full Content" button.
+ */
+@Composable
+private fun UserMessageContent(
+    content: String,
+    contentColor: Color,
+    isStreaming: Boolean
+) {
+    var isExpanded by remember { mutableStateOf(false) }
+    val trimmed = content.trim()
+    val lines = trimmed.split("\n")
+    val isLong = trimmed.length > 1500 || lines.size > 25
+
+    if (isLong && !isExpanded) {
+        // Collapsed view: show preview
+        val previewText = if (lines.size > 15) {
+            lines.take(15).joinToString("\n") + "\n..."
+        } else {
+            trimmed.take(800) + "..."
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = previewText,
+                style = MaterialTheme.typography.bodyLarge,
+                color = contentColor
+            )
+
+            // Show Full Content button
+            Surface(
+                onClick = { isExpanded = true },
+                shape = RoundedCornerShape(50),
+                color = contentColor.copy(alpha = 0.2f)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "Show Full Content (${lines.size} lines)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = contentColor.copy(alpha = 0.9f)
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = contentColor.copy(alpha = 0.9f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+        }
+    } else {
+        // Expanded or short message: show full content
+        Text(
+            text = trimmed,
+            style = MaterialTheme.typography.bodyLarge,
+            color = contentColor
+        )
     }
 }
 
