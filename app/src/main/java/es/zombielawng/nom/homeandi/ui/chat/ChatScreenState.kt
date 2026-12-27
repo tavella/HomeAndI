@@ -28,6 +28,10 @@ data class ChatScreenState(
     val streamingContent: String = "",
     /** Accumulated live reasoning (reasoning_content) of the streaming response. */
     val streamingReasoning: String = "",
+    /** Phase 7.3: true while a web_search tool call is in flight (iOS `isSearchingWeb`). */
+    val isSearchingWeb: Boolean = false,
+    /** Phase 7.3: live web-search status text (iOS `webSearchStatus`). */
+    val webSearchStatus: String? = null,
     /** Phase 4.2: raw search text entered in the drawer's search field. */
     val searchQuery: String = "",
     /** Phase 4.2: merged title + body search results (timestamp DESC). */

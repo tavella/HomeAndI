@@ -9,14 +9,17 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.material3.*
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -215,7 +218,11 @@ fun ChatBubble(
                             )
                         }
 
-
+                        // Phase 7.4: grounding badge — shown when the inference
+                        // server made a web call (iOS MessageBubbleView parity).
+                        if (!isUser) {
+                            GroundingBadge(groundingMetadataJson = message.groundingMetadataJson)
+                        }
 
                         Spacer(modifier = Modifier.height(4.dp))
 
@@ -484,6 +491,56 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
                 i++
             }
         }
+    }
+}
+
+/**
+ * Phase 7.4: grounding badge chip (iOS `MessageBubbleView` parity). Rendered
+ * under assistant bubbles whose message carries `groundingMetadataJson`
+ * (`{title, urls, isWeather}`): a blue capsule with a weather or globe icon
+ * plus the search title.
+ */
+@Composable
+fun GroundingBadge(
+    groundingMetadataJson: String?,
+    modifier: Modifier = Modifier
+) {
+    if (groundingMetadataJson.isNullOrBlank()) return
+
+    val title: String?
+    val isWeather: Boolean
+    try {
+        val json = org.json.JSONObject(groundingMetadataJson)
+        title = json.optString("title", "").takeIf { it.isNotEmpty() }
+        isWeather = json.optBoolean("isWeather", false)
+        if (title == null) return
+    } catch (e: Exception) {
+        return
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .padding(top = 6.dp)
+            .clip(CircleShape)
+            .background(Color(0x1F2196F3)) // blue 12% (iOS Color.blue.opacity(0.12))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Icon(
+            imageVector = if (isWeather) Icons.Rounded.WbSunny else Icons.Rounded.Language,
+            contentDescription = null,
+            tint = Color(0xFF2196F3),
+            modifier = Modifier.size(12.dp)
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = title,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color(0xFF2196F3),
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+        )
     }
 }
 

@@ -40,7 +40,9 @@ open class ChatRepository(
     private val preferencesManager: ServerPreferencesManager,
     private val sseChatService: SseChatService,
     private val presetsRepository: PresetsRepository,
-    private val context: Context? = null
+    private val context: Context? = null,
+    /** Phase 7.1: live web grounding (DuckDuckGo + weather ladders). */
+    private val webGroundingService: WebGroundingService = WebGroundingService()
 ) {
     private val gson = Gson()
     private var isOmlxBackend: Boolean = false
@@ -315,7 +317,7 @@ open class ChatRepository(
     /**
      * The streamed tool-loop pipeline shared by [streamSendMessage] and
      * [regenerateResponse]: build budgeted history, stream one turn, execute
-     * any `fetch_web_data` tool calls, re-stream, until a text-only response
+     * any `web_search` tool calls, re-stream, until a text-only response
      * (or the iteration cap is hit).
      */
     private suspend fun runGenerationLoop(
@@ -331,6 +333,11 @@ open class ChatRepository(
 
         var loopCount = 0
         val maxLoops = 5
+
+        // Phase 7.3: grounding metadata ({title, urls, isWeather}) captured from
+        // the first successful web_search and attached to the final assistant
+        // message (iOS `searchGroundingJson` parity).
+        var searchGroundingJson: String? = null
 
         while (loopCount < maxLoops) {
             loopCount++
@@ -356,7 +363,7 @@ open class ChatRepository(
                 minP = modelSettings?.minP,
                 repetitionPenalty = modelSettings?.repetitionPenalty,
                 presencePenalty = modelSettings?.presencePenalty,
-                tools = if (isSearchAllowed) listOf(fetchWebDataTool) else null
+                tools = if (isSearchAllowed) listOf(webSearchTool) else null
             )
 
             val outcome = collectStreamedTurn(sessionId, request) { send(it) }
@@ -378,13 +385,37 @@ open class ChatRepository(
 
                 // Process each tool call
                 for (toolCall in outcome.toolCalls) {
-                    if (toolCall.function.name == "fetch_web_data") {
-                        send(GenerationEvent.ToolCallStarted(sessionId, "fetch_web_data"))
-                        val url = parseUrlFromArgs(toolCall.function.arguments)
-                        val toolResultText = if (!url.isNullOrBlank()) {
-                            executeFetchWebData(url)
+                    val lowerName = toolCall.function.name.lowercase()
+                    // iOS parity: match the canonical `web_search` name, plus
+                    // search/web/weather-named variants when no MCP servers are
+                    // configured (Android has none yet — Phase 8).
+                    val isWebSearch = lowerName == "web_search" ||
+                        (lowerName.contains("search") || lowerName.contains("web") || lowerName.contains("weather"))
+
+                    if (isWebSearch) {
+                        send(GenerationEvent.ToolCallStarted(sessionId, "web_search"))
+
+                        // Phase 7.3: show the live "searching the web" status.
+                        val cleanModelName = getCleanModelName(model)
+                        send(GenerationEvent.WebSearchStarted(sessionId, "$cleanModelName is searching the web..."))
+
+                        val query = parseSearchQueryFromArgs(toolCall.function.arguments)
+                        val toolResultText: String
+                        if (query.isNullOrBlank()) {
+                            toolResultText = "Error: query not found or invalid format in tool arguments."
                         } else {
-                            "Error: URL not found or invalid format in tool arguments."
+                            val searchResult = webGroundingService.searchOrRetrieve(query)
+                            if (searchResult != null) {
+                                searchGroundingJson = gson.toJson(
+                                    mapOf(
+                                        "title" to searchResult.summaryTitle,
+                                        "urls" to searchResult.sourceURLs,
+                                        "isWeather" to searchResult.isWeather
+                                    )
+                                )
+                            }
+                            toolResultText = searchResult?.formattedContext
+                                ?: "No web search results found."
                         }
 
                         // Insert the tool result message
@@ -397,16 +428,17 @@ open class ChatRepository(
                                 timestamp = System.currentTimeMillis(),
                                 status = "SENT",
                                 toolCallId = toolCall.id,
-                                name = "fetch_web_data"
+                                name = toolCall.function.name
                             )
                         )
                         send(
                             GenerationEvent.ToolCallEnded(
                                 sessionId,
-                                "fetch_web_data",
+                                "web_search",
                                 success = !toolResultText.startsWith("Error")
                             )
                         )
+                        send(GenerationEvent.WebSearchFinished(sessionId))
                     }
                 }
                 // Loop: re-stream with tool results now in history.
@@ -419,7 +451,8 @@ open class ChatRepository(
                         role = "assistant",
                         content = outcome.content,
                         timestamp = System.currentTimeMillis(),
-                        status = "SENT"
+                        status = "SENT",
+                        groundingMetadataJson = searchGroundingJson
                     )
                 )
                 return
@@ -548,86 +581,46 @@ open class ChatRepository(
         throw lastError ?: IOException("SSE stream failed")
     }
 
-    private val fetchWebDataTool = ChatToolDefinition(
+    private val webSearchTool = ChatToolDefinition(
         type = "function",
         function = ChatFunctionDefinition(
-            name = "fetch_web_data",
-            description = "Fetches the raw text content or HTML from a given URL to retrieve up-to-date information.",
+            name = "web_search",
+            description = "Searches the live web or retrieves current weather and real-time facts.",
             parameters = ChatFunctionParameters(
                 type = "object",
                 properties = mapOf(
-                    "url" to ChatFunctionProperty(
+                    "query" to ChatFunctionProperty(
                         type = "string",
-                        description = "The absolute URL to fetch (e.g., https://example.com/api/data or https://news.ycombinator.com)."
+                        description = "The search query or weather location to look up."
                     )
                 ),
-                required = listOf("url")
+                required = listOf("query")
             )
         )
     )
 
-    private val nativeHttpClient = okhttp3.OkHttpClient.Builder()
-        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-        .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-        .build()
-
-    private suspend fun executeFetchWebData(urlStr: String): String = withContext(Dispatchers.IO) {
-        try {
-            val request = okhttp3.Request.Builder()
-                .url(urlStr)
-                .header("User-Agent", "Mozilla/5.0 (Android; Mobile; rv:100.0) Gecko/100.0 Firefox/100.0")
-                .build()
-            nativeHttpClient.newCall(request).execute().use { response ->
-                if (response.isSuccessful) {
-                    val body = response.body?.string() ?: ""
-                    val cleanText = cleanHtml(body)
-                    if (cleanText.length > 8000) {
-                        cleanText.take(8000) + "\n... [Content Truncated] ..."
-                    } else {
-                        cleanText
-                    }
-                } else {
-                    "Error: HTTP ${response.code} trying to fetch $urlStr"
-                }
-            }
-        } catch (e: Exception) {
-            "Error fetching URL: ${e.localizedMessage ?: e.message ?: "Unknown error"}"
+    /**
+     * Phase 7.3: extract the search query from the tool-call arguments.
+     * iOS parity (`ChatViewModel` tool loop): JSON `query`/`location` first,
+     * then the raw (non-JSON) arguments as the query.
+     */
+    private fun parseSearchQueryFromArgs(argsString: String): String? {
+        val trimmed = argsString.trim()
+        if (trimmed.isNotEmpty() && !trimmed.startsWith("{")) {
+            return trimmed
         }
-    }
-
-    private fun cleanHtml(html: String): String {
-        var text = html.replace(Regex("<script[\\s\\S]*?>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), "")
-        text = text.replace(Regex("<style[\\s\\S]*?>[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), "")
-        text = text.replace(Regex("<[\\s\\S]*?>"), " ")
-        text = text.replace("&nbsp;", " ")
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-        
-        val lines = text.split("\n")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        return lines.joinToString("\n")
-    }
-
-    private fun parseUrlFromArgs(argsString: String): String? {
-        try {
+        return try {
             val jsonObject = gson.fromJson(argsString, com.google.gson.JsonObject::class.java)
-            if (jsonObject.has("url")) {
-                return jsonObject.get("url").asString
-            }
+            jsonObject?.get("query")?.asString
+                ?: jsonObject?.get("location")?.asString
         } catch (e: Exception) {
-            val pattern = java.util.regex.Pattern.compile("https?://\\S+")
-            val matcher = pattern.matcher(argsString)
-            if (matcher.find()) {
-                var url = matcher.group()
-                url = url.trim { it == '"' || it == '}' || it == ']' || it == ' ' || it == '\'' || it == ',' }
-                return url
-            }
+            null
         }
-        return null
+    }
+
+    private fun getCleanModelName(modelId: String?): String {
+        if (modelId.isNullOrBlank()) return "Model"
+        return modelId.substringAfterLast('/')
     }
 
     /**
@@ -659,7 +652,7 @@ open class ChatRepository(
     }
 
     private val toolsSchemaTokensEstimate: Int by lazy {
-        ContextBudgeter.estimateTokenCount(gson.toJson(listOf(fetchWebDataTool)))
+        ContextBudgeter.estimateTokenCount(gson.toJson(listOf(webSearchTool)))
     }
 
     /**
@@ -679,9 +672,9 @@ open class ChatRepository(
             ?: preferencesManager.getSystemPromptSync(model)
         return if (isSearchAllowed) {
             val toolInstruction = """
-                You have access to a tool named `fetch_web_data`.
-                You MUST use it when the user asks for up-to-date information, search queries, real-time facts, news, or the contents of a specific web URL.
-                To retrieve web data, call the `fetch_web_data` tool with the absolute target URL.
+                You have access to a tool named `web_search`.
+                You MUST use it when the user asks for up-to-date information, search queries, real-time facts, news, weather, or current events.
+                To retrieve live information, call the `web_search` tool with a clear search query or weather location.
                 Once you receive the content from the tool, synthesize the information and answer the user's question accurately. Do not cite fake sources.
             """.trimIndent()
             if (baseSystemPrompt.isBlank()) {

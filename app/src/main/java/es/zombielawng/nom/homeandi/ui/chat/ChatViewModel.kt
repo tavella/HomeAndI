@@ -113,6 +113,17 @@ class ChatViewModel(
                         pendingReasoning.setLength(0)
                         clearStreamingState()
                     }
+                    is GenerationEvent.WebSearchStarted -> {
+                        // Phase 7.3: live "searching the web" status (iOS parity).
+                        _uiState.update {
+                            it.copy(isSearchingWeb = true, webSearchStatus = event.status)
+                        }
+                    }
+                    is GenerationEvent.WebSearchFinished -> {
+                        _uiState.update {
+                            it.copy(isSearchingWeb = false, webSearchStatus = null)
+                        }
+                    }
                     is GenerationEvent.ToolCallStarted,
                     is GenerationEvent.ToolCallEnded -> Unit // not surfaced in the transcript yet
                 }
@@ -148,7 +159,13 @@ class ChatViewModel(
         fallbackClearJob?.cancel()
         streamingFlushJob?.cancel()
         _uiState.update {
-            it.copy(streamingSessionId = null, streamingContent = "", streamingReasoning = "")
+            it.copy(
+                streamingSessionId = null,
+                streamingContent = "",
+                streamingReasoning = "",
+                isSearchingWeb = false,
+                webSearchStatus = null
+            )
         }
     }
 

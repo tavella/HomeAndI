@@ -566,6 +566,31 @@ fun ChatScreen(
                                             reasoning = combinedReasoning,
                                             isStreaming = true
                                         )
+                                        // Phase 7.3: live web-search status under the
+                                        // streaming bubble (iOS parity).
+                                        if (state.isSearchingWeb) {
+                                            Row(
+                                                modifier = Modifier.padding(
+                                                    start = 52.dp,
+                                                    top = 2.dp
+                                                ),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Language,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = state.webSearchStatus
+                                                        ?: "Searching web...",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                        }
                                     }
 
                                     state.activeSession?.id == state.generatingSessionId -> {
@@ -593,18 +618,38 @@ fun ChatScreen(
                                             Spacer(modifier = Modifier.width(8.dp))
                                             Column {
                                                 TypingIndicator()
-                                                val modelName = getCleanModelName(state.activeSession?.modelName)
-                                                val modelLine = if (state.isWebSearchActive && state.isWebSearchEnabled) {
-                                                    "$modelName + online search"
+                                                if (state.isSearchingWeb) {
+                                                    // Phase 7.3: live web-search status
+                                                    // (iOS ChatDetailView parity).
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Language,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(4.dp))
+                                                        Text(
+                                                            text = state.webSearchStatus
+                                                                ?: "Searching web...",
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
                                                 } else {
-                                                    modelName
+                                                    val modelName = getCleanModelName(state.activeSession?.modelName)
+                                                    val modelLine = if (state.isWebSearchActive && state.isWebSearchEnabled) {
+                                                        "$modelName + online search"
+                                                    } else {
+                                                        modelName
+                                                    }
+                                                    Text(
+                                                        text = "$modelLine is thinking...",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.padding(top = 4.dp)
+                                                    )
                                                 }
-                                                Text(
-                                                    text = "$modelLine is thinking...",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.padding(top = 4.dp)
-                                                )
                                             }
                                         }
                                     }

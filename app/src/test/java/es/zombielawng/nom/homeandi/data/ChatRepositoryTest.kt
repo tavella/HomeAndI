@@ -58,6 +58,19 @@ class ChatRepositoryTest {
         // legacy per-model prompt path for all existing tests.
         coEvery { presetsRepository.getPromptPreset(any()) } returns null
 
+        // Phase 7.3: route the grounding service's external lookups (wttr.in,
+        // DuckDuckGo, Open-Meteo) through the MockWebServer so tool-loop tests
+        // never hit the real network.
+        val groundingClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val original = chain.request()
+                val rewritten = original.newBuilder()
+                    .url(server.url(original.url.encodedPath + "?" + original.url.encodedQuery))
+                    .build()
+                chain.proceed(rewritten)
+            }
+            .build()
+
         repository = spyk(ChatRepository(
             chatSessionDao = chatSessionDao,
             chatMessageDao = chatMessageDao,
@@ -65,7 +78,8 @@ class ChatRepositoryTest {
             preferencesManager = preferencesManager,
             presetsRepository = presetsRepository,
             sseChatService = SseChatService(OkHttpClient(), baseUrl = server.url("/").toString()),
-            context = context
+            context = context,
+            webGroundingService = WebGroundingService(groundingClient)
         ))
     }
 
@@ -427,62 +441,72 @@ class ChatRepositoryTest {
         assertEquals("42", assistantMsg.content)
     }
 
-    // ---------- streamSendMessage: fetch_web_data tool loop ----------
+    // ---------- streamSendMessage: web_search tool loop (Phase 7.3) ----------
 
     @Test
-    fun `streamSendMessage executes fetch_web_data tool loop and persists cleaned tool result before final answer`() = runTest {
-        val toolUrl = server.url("/page").toString()
-
+    fun `streamSendMessage executes web_search tool loop persists tool result and grounding on final answer`() = runTest {
         val sessionId = "session-tool"
         stubSession(sessionId, modelName = "tool-model", title = "Tool Chat")
         every { preferencesManager.getWebSearchEnabledSync() } returns true
         coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(
-            ChatMessageEntity(id = "msg-1", sessionId = sessionId, role = "user", content = "What does the page say?")
+            ChatMessageEntity(id = "msg-1", sessionId = sessionId, role = "user", content = "What is the weather in Austin?")
         )
 
-        // Request order: SSE turn 1 (tool call) → tool fetch → SSE turn 2 (final answer)
+        // Request order: SSE turn 1 (tool call) → grounding search → SSE turn 2 (final answer)
         server.enqueue(sseResponse(
-            sseBody(toolCallChunk("call-1", "fetch_web_data", """{"url": "$toolUrl"}"""))
+            sseBody(toolCallChunk("call-1", "web_search", """{"query": "weather in Austin, TX"}"""))
         ))
-        server.enqueue(MockResponse().setBody(
-            "<html><head><style>body{color:red}</style></head>" +
-                "<body><p>Hello from the web</p><script>var x = 1;</script></body></html>"
+        server.enqueue(MockResponse().setResponseCode(200).setBody(
+            """{"nearest_area":[{"areaName":[{"value":"Austin"}],"region":[{"value":"Texas"}],"country":[{"value":"United States of America"}]}],""" +
+                """"current_condition":[{"temp_F":"78","temp_C":"26","FeelsLikeF":"80","FeelsLikeC":"27","humidity":"55","windspeedMiles":"8","winddir16Point":"SSE","precipInches":"0.0","weatherDesc":[{"value":"Partly cloudy"}]}],""" +
+                """"weather":[{"date":"2026-12-05","maxtempF":"82","mintempF":"61","hourly":[{"weatherDesc":[{"value":"Sunny"}]}]}]}"""
         ))
-        server.enqueue(sseResponse(sseBody(contentChunk("The page says hello"))))
+        server.enqueue(sseResponse(sseBody(contentChunk("It is 78°F and partly cloudy in Austin."))))
 
         val events = mutableListOf<GenerationEvent>()
-        repository.streamSendMessage(sessionId = sessionId, userPrompt = "What does the page say?", isWebSearchActive = true)
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "What is the weather in Austin?", isWebSearchActive = true)
             .collect { events.add(it) }
 
         // Tool lifecycle events surfaced for the UI
-        assertTrue(events.any { it is GenerationEvent.ToolCallStarted && it.toolName == "fetch_web_data" })
-        assertTrue(events.any { it is GenerationEvent.ToolCallEnded && it.toolName == "fetch_web_data" && it.success })
+        assertTrue(events.any { it is GenerationEvent.ToolCallStarted && it.toolName == "web_search" })
+        assertTrue(events.any { it is GenerationEvent.ToolCallEnded && it.toolName == "web_search" && it.success })
+        assertTrue(events.any { it is GenerationEvent.WebSearchStarted })
+        assertTrue(events.any { it is GenerationEvent.WebSearchFinished })
 
         val inserted = insertedMessages()
 
         val toolMsg = inserted.first { it.role == "tool" }
-        assertEquals("fetch_web_data", toolMsg.name)
+        assertEquals("web_search", toolMsg.name)
         assertEquals("call-1", toolMsg.toolCallId)
-        assertTrue(toolMsg.content.contains("Hello from the web"))
-        assertFalse(toolMsg.content.contains("<p>")) // HTML stripped
-        assertFalse(toolMsg.content.contains("color:red")) // <style> content stripped
-        assertFalse(toolMsg.content.contains("var x")) // <script> content stripped
+        assertTrue(toolMsg.content.contains("Austin"))
+        assertTrue(toolMsg.content.contains("78"))
+        assertTrue(toolMsg.content.startsWith("[Verified Real-Time Live Weather Information"))
 
         val assistantToolMsg = inserted.first { it.role == "assistant" && it.toolCallsJson != null }
         assertNotNull(assistantToolMsg.toolCallsJson)
 
         val finalMsg = inserted.first { it.role == "assistant" && it.status == "SENT" && it.toolCallsJson == null }
-        assertEquals("The page says hello", finalMsg.content)
+        assertEquals("It is 78°F and partly cloudy in Austin.", finalMsg.content)
 
-        // Tool definition advertised on both streamed turns (request 0 and 2; request 1 is the tool fetch)
+        // Phase 7.3: grounding JSON attached to the final assistant message only.
+        assertNotNull(finalMsg.groundingMetadataJson)
+        val grounding = JsonParser.parseString(finalMsg.groundingMetadataJson).asJsonObject
+        assertTrue(grounding.get("title").asString.contains("Austin"))
+        assertTrue(grounding.get("isWeather").asBoolean)
+        assertTrue(grounding.getAsJsonArray("urls").size() > 0)
+        assertTrue(inserted.filter { it.role == "assistant" }.all { m ->
+            m.toolCallsJson != null || m.groundingMetadataJson == null || m.id == finalMsg.id
+        })
+
+        // Tool definition advertised on both streamed turns (request 0 and 2; request 1 is the grounding fetch)
         val turn1 = requestBodyOf(server.takeRequest())
-        val toolFetch = server.takeRequest()
+        val groundingFetch = server.takeRequest()
         val turn2 = requestBodyOf(server.takeRequest())
-        assertEquals("GET", toolFetch.method)
+        assertEquals("GET", groundingFetch.method)
         assertTrue(turn1.getAsJsonArray("tools")[0].asJsonObject
-            .getAsJsonObject("function").get("name").asString == "fetch_web_data")
+            .getAsJsonObject("function").get("name").asString == "web_search")
         assertTrue(turn2.getAsJsonArray("tools")[0].asJsonObject
-            .getAsJsonObject("function").get("name").asString == "fetch_web_data")
+            .getAsJsonObject("function").get("name").asString == "web_search")
     }
 
     @Test
@@ -492,9 +516,9 @@ class ChatRepositoryTest {
         every { preferencesManager.getWebSearchEnabledSync() } returns true
         coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
 
-        // Tool call WITHOUT a url argument → tool result is an error string, no network needed
+        // Tool call WITHOUT a query argument → tool result is an error string, no network needed
         repeat(5) {
-            server.enqueue(sseResponse(sseBody(toolCallChunk("call-x", "fetch_web_data", "{}"))))
+            server.enqueue(sseResponse(sseBody(toolCallChunk("call-x", "web_search", "{}"))))
         }
 
         try {
@@ -522,6 +546,38 @@ class ChatRepositoryTest {
         val inserted = insertedMessages()
         assertTrue(inserted.none { it.role == "tool" }) // Unknown tool must not produce a tool result
         assertTrue(inserted.any { it.role == "assistant" && it.content == "Done" })
+    }
+
+    @Test
+    fun `streamSendMessage matches search-named tool variants as web search`() = runTest {
+        val sessionId = "session-variant"
+        stubSession(sessionId)
+        every { preferencesManager.getWebSearchEnabledSync() } returns true
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns emptyList()
+
+        // iOS parity: any tool whose name contains search/web/weather is treated
+        // as web_search when no MCP servers are configured (Android has none).
+        // Query "Madrid" is not weather/zip → DDG HTML (no snippets) → DDG
+        // Instant Answer (no facts) → weather fallback → wttr.in JSON.
+        server.enqueue(sseResponse(sseBody(toolCallChunk("call-2", "get_weather", """{"location": "Madrid"}"""))))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("<html><body>no results</body></html>"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"AbstractText":"","Answer":"","RelatedTopics":[]}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(
+            """{"nearest_area":[{"areaName":[{"value":"Madrid"}],"region":[{"value":"Community of Madrid"}],"country":[{"value":"Spain"}]}],""" +
+                """"current_condition":[{"temp_F":"50","temp_C":"10","FeelsLikeF":"48","FeelsLikeC":"9","humidity":"70","windspeedMiles":"5","winddir16Point":"N","precipInches":"0.0","weatherDesc":[{"value":"Clear"}]}],""" +
+                """"weather":[]}"""
+        ))
+        server.enqueue(sseResponse(sseBody(contentChunk("It is 50°F and clear in Madrid."))))
+
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "weather in Madrid?", isWebSearchActive = true).collect { }
+
+        val inserted = insertedMessages()
+        val toolMsg = inserted.first { it.role == "tool" }
+        assertEquals("get_weather", toolMsg.name) // original name preserved
+        assertTrue(toolMsg.content.contains("Madrid"))
+
+        val finalMsg = inserted.first { it.role == "assistant" && it.status == "SENT" && it.toolCallsJson == null }
+        assertNotNull(finalMsg.groundingMetadataJson)
     }
 
     // ---------- streamSendMessage: error paths ----------
@@ -607,7 +663,7 @@ class ChatRepositoryTest {
 
         val userMsg = ChatMessageEntity(id = "u1", sessionId = sessionId, role = "user", content = "What is 2+2?", timestamp = 1000)
         val target = ChatMessageEntity(id = "a1", sessionId = sessionId, role = "assistant", content = "old answer", timestamp = 2000)
-        val toolTurn = ChatMessageEntity(id = "a2", sessionId = sessionId, role = "assistant", content = "", timestamp = 3000, toolCallsJson = """[{"id":"c1","function":{"name":"fetch_web_data","arguments":"{}"}}]""")
+        val toolTurn = ChatMessageEntity(id = "a2", sessionId = sessionId, role = "assistant", content = "", timestamp = 3000, toolCallsJson = """[{"id":"c1","function":{"name":"web_search","arguments":"{}"}}]""")
         val toolResult = ChatMessageEntity(id = "t1", sessionId = sessionId, role = "tool", content = "stuff", timestamp = 4000)
         val fullHistory = listOf(userMsg, target, toolTurn, toolResult)
 

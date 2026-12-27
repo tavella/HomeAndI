@@ -17,6 +17,10 @@ sealed class GenerationEvent {
     data class Delta(val sessionId: String, val content: String = "", val reasoning: String = "") : GenerationEvent()
     data class ToolCallStarted(val sessionId: String, val toolName: String) : GenerationEvent()
     data class ToolCallEnded(val sessionId: String, val toolName: String, val success: Boolean) : GenerationEvent()
+    /** Phase 7.3: a web_search tool call started; carries the live status text. */
+    data class WebSearchStarted(val sessionId: String, val status: String) : GenerationEvent()
+    /** Phase 7.3: the web_search tool call finished (success or graceful failure). */
+    data class WebSearchFinished(val sessionId: String) : GenerationEvent()
     data class Done(val sessionId: String) : GenerationEvent()
     data class Error(val sessionId: String, val message: String) : GenerationEvent()
     data class Cancelled(val sessionId: String) : GenerationEvent()
