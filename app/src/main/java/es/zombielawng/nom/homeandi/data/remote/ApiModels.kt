@@ -26,7 +26,9 @@ data class ChatCompletionRequest(
     @SerializedName("top_k") val topK: Int? = null,
     @SerializedName("min_p") val minP: Double? = null,
     @SerializedName("repetition_penalty") val repetitionPenalty: Double? = null,
-    @SerializedName("presence_penalty") val presencePenalty: Double? = null
+    @SerializedName("presence_penalty") val presencePenalty: Double? = null,
+    /** Phase 8.8: server-side tool-result token cap (oMLX setting). */
+    @SerializedName("max_tool_result_tokens") val maxToolResultTokens: Int? = null
 )
 
 /**

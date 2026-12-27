@@ -389,6 +389,7 @@ open class ChatRepository(
                 minP = modelSettings?.minP,
                 repetitionPenalty = modelSettings?.repetitionPenalty,
                 presencePenalty = modelSettings?.presencePenalty,
+                maxToolResultTokens = modelSettings?.maxToolResultTokens,
                 tools = if (toolsList.size() > 0) toolsList else null
             )
 
