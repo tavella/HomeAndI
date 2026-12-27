@@ -212,10 +212,27 @@ fun ChatBubble(
                         // (<think>/<thought> blocks are stripped — iOS parity)
                         val displayContent = if (isUser) message.content else stripThinkingTags(message.content)
                         if (displayContent.isNotBlank()) {
-                            MarkdownMessage(
-                                text = displayContent,
-                                contentColor = contentColor
-                            )
+                            // Phase 9.1: Parse into blocks for code block cards vs text
+                            val blocks = remember(displayContent) { parseMarkdownBlocks(displayContent) }
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                for (block in blocks) {
+                                    when (block) {
+                                        is MarkdownBlock.CodeBlock -> {
+                                            CodeBlockCard(
+                                                language = block.language,
+                                                code = block.code
+                                            )
+                                        }
+                                        is MarkdownBlock.TextBlock -> {
+                                            MarkdownRenderer(
+                                                markdown = block.text,
+                                                textColor = contentColor,
+                                                isStreaming = isStreaming
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         // Phase 7.4: grounding badge — shown when the inference

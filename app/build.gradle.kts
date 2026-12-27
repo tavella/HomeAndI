@@ -112,6 +112,12 @@ dependencies {
     // PDF text extraction for document attachments (Phase 3.3, plan D7)
     implementation(libs.pdfbox.android)
 
+    // Markwon markdown rendering (Phase 9.1)
+    implementation(libs.markwon.core)
+    implementation(libs.markwon.ext.tables)
+    implementation(libs.markwon.ext.strikethrough)
+    implementation(libs.markwon.ext.tasklist)
+
 
     // Testing
     testImplementation(libs.junit)
