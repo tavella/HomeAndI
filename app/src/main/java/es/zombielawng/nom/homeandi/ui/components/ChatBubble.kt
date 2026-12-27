@@ -583,7 +583,7 @@ private fun UserMessageContent(
                         color = contentColor.copy(alpha = 0.9f)
                     )
                     Icon(
-                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                        imageVector = Icons.Rounded.ExpandMore,
                         contentDescription = null,
                         tint = contentColor.copy(alpha = 0.9f),
                         modifier = Modifier.size(14.dp)
