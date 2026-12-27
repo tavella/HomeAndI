@@ -10,9 +10,10 @@ import androidx.room.RoomDatabase
         ChatSessionEntity::class,
         ChatMessageEntity::class,
         HostPresetEntity::class,
-        PromptPresetEntity::class
+        PromptPresetEntity::class,
+        McpServerEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -21,6 +22,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun chatMessageDao(): ChatMessageDao
     abstract fun hostPresetDao(): HostPresetDao
     abstract fun promptPresetDao(): PromptPresetDao
+    abstract fun mcpServerDao(): McpServerDao
 
     companion object {
         @Volatile
@@ -113,6 +115,29 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Phase 8: MCP tool servers (iOS MCPServerConfig parity).
+         * Array-on-server-row decision — tools are discovered at runtime and
+         * only the per-server disabled set is persisted, so there is no
+         * mcp_tools table. Bearer tokens live in the Keystore-backed
+         * SecretStore under `mcp.<id>`; bearerKeyRef records the account.
+         */
+        val MIGRATION_6_7 = object : androidx.room.migration.Migration(6, 7) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS mcp_servers (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "name TEXT NOT NULL, " +
+                        "url TEXT NOT NULL, " +
+                        "bearerKeyRef TEXT, " +
+                        "allowSelfSigned INTEGER NOT NULL DEFAULT 0, " +
+                        "enabled INTEGER NOT NULL DEFAULT 1, " +
+                        "disabledToolNamesJson TEXT NOT NULL DEFAULT '[]', " +
+                        "createdAt INTEGER NOT NULL)"
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -122,7 +147,7 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
-                        MIGRATION_4_5, MIGRATION_5_6
+                        MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7
                     )
                     .fallbackToDestructiveMigration()
                     .build()
