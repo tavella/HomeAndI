@@ -1,6 +1,7 @@
 package es.zombielawng.nom.homeandi.ui.components
 
 import androidx.compose.foundation.BorderStroke
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -60,6 +61,8 @@ fun ChatBubble(
     reasoning: String = "",
     /** True while this bubble is being streamed — thinking section starts expanded. */
     isStreaming: Boolean = false,
+    /** Phase 4.3: jump-to-message flash — tints the bubble yellow while true. */
+    highlight: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val isUser = message.role.lowercase() == "user"
@@ -71,10 +74,18 @@ fun ChatBubble(
         RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
     }
 
-    val bubbleBg = if (isUser) {
+    val baseBubbleBg = if (isUser) {
         MaterialTheme.colorScheme.primaryContainer
     } else {
         MaterialTheme.colorScheme.surfaceVariant
+    }
+
+    // Phase 4.3: yellow tint while the jump highlight is active; ChatScreen
+    // clears the target after 2 s, so the tint appears and fades with it.
+    val bubbleBg = if (highlight) {
+        androidx.compose.ui.graphics.lerp(baseBubbleBg, Color(0xFFFFEB3B), 0.40f)
+    } else {
+        baseBubbleBg
     }
 
     val contentColor = if (isUser) {

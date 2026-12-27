@@ -3,11 +3,12 @@ package es.zombielawng.nom.homeandi
 import android.app.Application
 import es.zombielawng.nom.homeandi.BuildConfig
 import es.zombielawng.nom.homeandi.data.local.AppDatabase
+import es.zombielawng.nom.homeandi.data.repository.ChatRepository
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.DynamicUrlInterceptor
 import es.zombielawng.nom.homeandi.data.remote.HomeAndIApiService
 import es.zombielawng.nom.homeandi.data.remote.SseChatService
-import es.zombielawng.nom.homeandi.data.repository.ChatRepository
+import es.zombielawng.nom.homeandi.data.worker.PurgeWorker
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import retrofit2.Retrofit
@@ -93,5 +94,9 @@ class HomeAndIApplication : Application() {
             sseChatService = sseChatService,
             context = this
         )
+
+        // 7. Phase 4.4: purge trash older than 30 days (iOS purgeExpiredTrashedChats
+        //    parity) at launch + daily via WorkManager.
+        PurgeWorker.schedule(this)
     }
 }

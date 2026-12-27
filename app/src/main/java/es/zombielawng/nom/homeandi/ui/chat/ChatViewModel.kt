@@ -161,7 +161,9 @@ class ChatViewModel(
 
     private fun observeSessions() {
         viewModelScope.launch {
-            repository.getAllSessions().collect { sessionList ->
+            // Phase 4.4: only active (non-trashed) sessions show in the drawer;
+            // trashed ones live on the Deleted Chats screen.
+            repository.getActiveSessions().collect { sessionList ->
                 _uiState.update { currentState ->
                     val lastSessionId = preferencesManager.getLastSessionIdSync()
                     val targetId = pendingActiveSessionId ?: currentState.activeSession?.id ?: lastSessionId
@@ -381,10 +383,49 @@ class ChatViewModel(
         }
     }
 
+    /** Phase 4.4: soft delete — the session moves to the Deleted Chats screen. */
     fun deleteSession(sessionId: String) {
         viewModelScope.launch {
-            repository.deleteSession(sessionId)
+            repository.trashSession(sessionId)
         }
+    }
+
+    // ---------- Phase 4.1/4.2: conversation search (300 ms debounce) ----------
+
+    private var searchJob: Job? = null
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            _uiState.update { it.copy(searchResults = emptyList(), isSearching = false) }
+            return
+        }
+        searchJob = viewModelScope.launch {
+            delay(SEARCH_DEBOUNCE_MS)
+            _uiState.update { it.copy(isSearching = true) }
+            val results = repository.searchConversations(query)
+            // Only apply if the query hasn't changed while we waited.
+            if (_uiState.value.searchQuery == query) {
+                _uiState.update { it.copy(searchResults = results, isSearching = false) }
+            }
+        }
+    }
+
+    fun clearSearch() {
+        searchJob?.cancel()
+        _uiState.update { it.copy(searchQuery = "", searchResults = emptyList(), isSearching = false) }
+    }
+
+    // ---------- Phase 4.3: jump-to-message from a search result ----------
+
+    /** Sets the jump target; ChatScreen scrolls to it and flashes the bubble. */
+    fun jumpToMessage(messageId: String?) {
+        _uiState.update { it.copy(jumpToMessageId = messageId) }
+    }
+
+    fun clearJumpToMessage() {
+        _uiState.update { it.copy(jumpToMessageId = null) }
     }
 
     fun updateSessionScreenshot(sessionId: String, path: String?) {
@@ -538,6 +579,9 @@ class ChatViewModel(
         /** Safety net: clear the live bubble this long after Done if the
          * finalized message never shows up in the Room flow. */
         private const val FALLBACK_CLEAR_DELAY_MS = 2500L
+
+        /** Phase 4.2: iOS parity — search debounce window. */
+        private const val SEARCH_DEBOUNCE_MS = 300L
     }
 
     class Factory(

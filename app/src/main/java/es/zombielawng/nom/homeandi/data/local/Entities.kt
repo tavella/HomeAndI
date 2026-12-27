@@ -10,7 +10,11 @@ data class ChatSessionEntity(
     val modelName: String,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
-    val screenshotPath: String? = null
+    val screenshotPath: String? = null,
+    /** Phase 4.4 soft delete (iOS parity: Conversation.isTrashed). */
+    val isTrashed: Boolean = false,
+    /** When the session moved to the trash; null while not trashed. */
+    val trashedAt: Long? = null
 )
 
 @Entity(
@@ -41,8 +45,33 @@ data class ChatMessageEntity(
 
 @Dao
 interface ChatSessionDao {
+    @Query("SELECT * FROM chat_sessions WHERE isTrashed = 0 ORDER BY updatedAt DESC")
+    fun getActiveSessions(): Flow<List<ChatSessionEntity>>
+
+    /** One-shot snapshot of active sessions (search title matching, export). */
+    @Query("SELECT * FROM chat_sessions WHERE isTrashed = 0 ORDER BY updatedAt DESC")
+    suspend fun getActiveSessionsOnce(): List<ChatSessionEntity>
+
+    /** One-shot snapshot of ALL sessions including trashed (export). */
     @Query("SELECT * FROM chat_sessions ORDER BY updatedAt DESC")
-    fun getAllSessions(): Flow<List<ChatSessionEntity>>
+    suspend fun getAllSessionsOnce(): List<ChatSessionEntity>
+
+    /** Phase 4.4: trashed sessions, newest-trash first. */
+    @Query("SELECT * FROM chat_sessions WHERE isTrashed = 1 ORDER BY trashedAt DESC")
+    fun getTrashedSessions(): Flow<List<ChatSessionEntity>>
+
+    /** One-shot snapshot of trashed sessions (Delete All, purge). */
+    @Query("SELECT * FROM chat_sessions WHERE isTrashed = 1 ORDER BY trashedAt DESC")
+    suspend fun getTrashedSessionsOnce(): List<ChatSessionEntity>
+
+    /**
+     * Phase 4.4: auto-purge. Trashed before [cutoff] AND (trashedAt set or NULL).
+     * NULL trashedAt rows are purged only when older than the cutoff, since the
+     * fallback would otherwise wipe every pre-migration trash entry instantly;
+     * callers pass [fallbackCutoff] = now − 30 days for that case.
+     */
+    @Query("DELETE FROM chat_sessions WHERE isTrashed = 1 AND (trashedAt IS NOT NULL AND trashedAt < :cutoff OR trashedAt IS NULL AND updatedAt < :fallbackCutoff)")
+    suspend fun deletePurgedSessions(cutoff: Long, fallbackCutoff: Long): Int
 
     @Query("SELECT * FROM chat_sessions WHERE id = :sessionId LIMIT 1")
     suspend fun getSessionById(sessionId: String): ChatSessionEntity?
@@ -67,6 +96,22 @@ interface ChatMessageDao {
 
     @Query("SELECT * FROM chat_messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
     suspend fun getMessagesForSessionSync(sessionId: String): List<ChatMessageEntity>
+
+    /**
+     * Every message of every non-trashed session, newest first — the source
+     * set for the Phase 4.1 Kotlin-side search scan (iOS parity: the iOS
+     * service scans all message contents in memory too; see AppDatabase note).
+     */
+    @Query(
+        "SELECT m.* FROM chat_messages m JOIN chat_sessions s ON s.id = m.sessionId " +
+                "WHERE s.isTrashed = 0 ORDER BY m.timestamp DESC"
+    )
+    suspend fun getAllActiveMessagesOnce(): List<ChatMessageEntity>
+
+    /** Newest message content of a session (search-result snippet source, iOS
+     *  `lastMessageSnippet` parity). */
+    @Query("SELECT content FROM chat_messages WHERE sessionId = :sessionId ORDER BY timestamp DESC LIMIT 1")
+    suspend fun getLatestMessageContent(sessionId: String): String?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: ChatMessageEntity)

@@ -49,7 +49,7 @@ class ChatViewModelTest {
 
         val defaultSession = ChatSessionEntity("session-1", "Default Session", "meta-llama-3-8b")
         sessionsFlow.value = listOf(defaultSession)
-        every { repository.getAllSessions() } returns sessionsFlow
+        every { repository.getActiveSessions() } returns sessionsFlow
         every { repository.getMessagesForSession(any()) } returns flowOf(emptyList())
         every { preferencesManager.getLastSessionIdSync() } returns "session-1"
 

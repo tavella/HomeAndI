@@ -15,6 +15,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import es.zombielawng.nom.homeandi.data.export.ExportFormat
 import es.zombielawng.nom.homeandi.ui.components.ConnectionState
 import es.zombielawng.nom.homeandi.ui.components.ConnectionStatusBadge
 import es.zombielawng.nom.homeandi.util.PrivateAddressDetector
@@ -23,7 +24,8 @@ import es.zombielawng.nom.homeandi.util.PrivateAddressDetector
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenDeletedChats: () -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -35,6 +37,35 @@ fun SettingsScreen(
         state.saveMessage?.let { msg ->
             snackbarHostState.showSnackbar(msg)
             viewModel.clearSaveMessage()
+        }
+    }
+
+    // Phase 4.5: export/import feedback shares the snackbar lane.
+    LaunchedEffect(state.dataActionMessage) {
+        state.dataActionMessage?.let { msg ->
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearDataActionMessage()
+        }
+    }
+
+    // Phase 4.5: SAF launchers for the JSON export/import bridge.
+    val exportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.CreateDocument(
+            ExportFormat.MIME_TYPE
+        )
+    ) { uri ->
+        if (uri != null) {
+            val fileName = "${ExportFormat.FILE_NAME_PREFIX}-" +
+                    java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                        .format(java.util.Date()) + ".json"
+            viewModel.exportConversations(uri, fileName)
+        }
+    }
+    val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importConversations(uri)
         }
     }
 
@@ -155,6 +186,97 @@ fun SettingsScreen(
                 }
             }
 
+            // Phase 4.4/4.5: Data section — trash + export/import bridge
+            Text(text = "Data", style = MaterialTheme.typography.titleMedium)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onOpenDeletedChats() }
+                            .padding(vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.RestoreFromTrash,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = "Deleted Chats", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = "Recover chats deleted in the last 30 days",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.outline
+                        )
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                val fileName = "${ExportFormat.FILE_NAME_PREFIX}-" +
+                                        java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                                            .format(java.util.Date()) + ".json"
+                                exportLauncher.launch(fileName)
+                            }
+                            .padding(vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.UploadFile,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = "Export Conversations", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = "Save all chats to a JSON file",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { importLauncher.launch(arrayOf(ExportFormat.MIME_TYPE, "text/*")) }
+                            .padding(vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(text = "Import Conversations", style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                text = "Merge chats from a JSON export file",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                        }
+                    }
+                }
+            }
 
 
             // Connection Status Section

@@ -9,11 +9,14 @@ import es.zombielawng.nom.homeandi.data.local.ChatMessageDao
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
 import es.zombielawng.nom.homeandi.data.local.ChatSessionDao
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
+import es.zombielawng.nom.homeandi.data.export.ExportImportManager
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.remote.*
+import es.zombielawng.nom.homeandi.data.search.ConversationSearchResult
 import es.zombielawng.nom.homeandi.util.DiagnosticDataProcessor
 import es.zombielawng.nom.homeandi.util.ImageUtils
 import es.zombielawng.nom.homeandi.util.NetworkResult
+import es.zombielawng.nom.homeandi.util.SearchTextUtils
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.CancellationException
@@ -45,7 +48,13 @@ open class ChatRepository(
     @Volatile
     private var lastKnownModels: List<ModelData> = emptyList()
 
-    fun getAllSessions(): Flow<List<ChatSessionEntity>> = chatSessionDao.getAllSessions()
+    fun getActiveSessions(): Flow<List<ChatSessionEntity>> = chatSessionDao.getActiveSessions()
+
+    /** Phase 4.4: trashed sessions, newest-trash first (Deleted Chats screen). */
+    fun getTrashedSessions(): Flow<List<ChatSessionEntity>> = chatSessionDao.getTrashedSessions()
+
+    /** Phase 4.5: JSON export/import bridge (plan D1). */
+    val exportImportManager = ExportImportManager(chatSessionDao, chatMessageDao)
 
     fun getMessagesForSession(sessionId: String): Flow<List<ChatMessageEntity>> =
         chatMessageDao.getMessagesForSession(sessionId)
@@ -65,6 +74,47 @@ open class ChatRepository(
         newSession
     }
 
+    suspend fun updateSession(session: ChatSessionEntity) = withContext(Dispatchers.IO) {
+        chatSessionDao.updateSession(session)
+    }
+
+    // ---------- Phase 4.4: trash / restore / purge (iOS DeletedChats parity) ----------
+
+    /**
+     * Soft delete (iOS `ConversationListView.deleteSession` parity): flags the
+     * session trashed, stamps [ChatSessionEntity.trashedAt], and drops the
+     * cached screenshot (path + file). Messages are kept — restore brings the
+     * whole conversation back; [PurgeWorker] hard-deletes after 30 days.
+     */
+    suspend fun trashSession(sessionId: String) = withContext(Dispatchers.IO) {
+        val session = chatSessionDao.getSessionById(sessionId) ?: return@withContext
+        chatSessionDao.updateSession(
+            session.copy(
+                isTrashed = true,
+                trashedAt = System.currentTimeMillis(),
+                screenshotPath = null
+            )
+        )
+        context?.let { ctx ->
+            runCatching {
+                java.io.File(ctx.filesDir, "screenshot_$sessionId.png").delete()
+            }
+        }
+    }
+
+    /** Restore from trash (iOS leading-swipe parity): also bumps updatedAt. */
+    suspend fun restoreSession(sessionId: String) = withContext(Dispatchers.IO) {
+        val session = chatSessionDao.getSessionById(sessionId) ?: return@withContext
+        chatSessionDao.updateSession(
+            session.copy(
+                isTrashed = false,
+                trashedAt = null,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    /** Hard delete — the "Delete Now" action on the Deleted Chats screen. */
     suspend fun deleteSession(sessionId: String) = withContext(Dispatchers.IO) {
         val session = chatSessionDao.getSessionById(sessionId)
         if (session != null) {
@@ -72,9 +122,97 @@ open class ChatRepository(
         }
     }
 
-    suspend fun updateSession(session: ChatSessionEntity) = withContext(Dispatchers.IO) {
-        chatSessionDao.updateSession(session)
+    /** Hard-deletes every trashed session ("Delete All" action). */
+    suspend fun deleteAllTrashedSessions() = withContext(Dispatchers.IO) {
+        chatSessionDao.getTrashedSessionsOnce().forEach { chatSessionDao.deleteSession(it) }
     }
+
+    /**
+     * iOS `purgeExpiredTrashedChats` parity: hard-delete sessions trashed more
+     * than [PURGE_AFTER_MS] ago. Run at launch and by [PurgeWorker].
+     * Returns the number of purged sessions.
+     */
+    suspend fun purgeExpiredTrashedChats(): Int = withContext(Dispatchers.IO) {
+        val cutoff = System.currentTimeMillis() - PURGE_AFTER_MS
+        chatSessionDao.deletePurgedSessions(cutoff, cutoff)
+    }
+
+    // ---------- Phase 4.1/4.2: conversation search (iOS ConversationSearchService parity) ----------
+
+    /**
+     * Searches message bodies and session titles with case- and
+     * diacritic-insensitive substring matching, merged into
+     * timestamp-descending results (iOS OR-token semantics, no role filter).
+     *
+     * This is a direct port of iOS `ConversationSearchService.search`, which
+     * scans in memory with `range(of: token, [.caseInsensitive,
+     * .diacriticInsensitive])` — FTS was evaluated and rejected for parity +
+     * platform reasons (see the [AppDatabase] companion note). At personal-chat
+     * scale the scan is comfortably within the 300 ms interaction budget.
+     */
+    suspend fun searchConversations(query: String): List<ConversationSearchResult> =
+        withContext(Dispatchers.IO) {
+            val tokens = SearchTextUtils.tokenize(query)
+            if (tokens.isEmpty()) return@withContext emptyList()
+            val results = mutableListOf<ConversationSearchResult>()
+
+            val sessions = chatSessionDao.getActiveSessionsOnce()
+            val sessionsById = sessions.associateBy { it.id }
+            // One pass over every message of every active session (iOS parity:
+            // it iterates `session.sortedMessages` the same way).
+            val messages = chatMessageDao.getAllActiveMessagesOnce()
+            // Normalize each content once per search; tokens are already folded.
+            val normalizedContents = HashMap<String, String>(messages.size)
+
+            for (message in messages) {
+                val normalized = normalizedContents.getOrPut(message.content) {
+                    SearchTextUtils.normalize(message.content)
+                }
+                if (tokens.any { normalized.contains(it) }) {
+                    val session = sessionsById[message.sessionId] ?: continue
+                    val snippet = SearchTextUtils.snippetWithHighlights(message.content, tokens)
+                    results.add(
+                        ConversationSearchResult(
+                            id = "msg_${message.id}",
+                            sessionId = message.sessionId,
+                            sessionTitle = session.title,
+                            titleHighlights = SearchTextUtils.findMatchRanges(session.title, tokens),
+                            matchedMessageId = message.id,
+                            matchedRole = message.role,
+                            snippet = snippet.text,
+                            snippetHighlights = snippet.highlights,
+                            timestamp = message.timestamp,
+                            isTitleMatch = false
+                        )
+                    )
+                }
+            }
+
+            // Session title hits (iOS: title checked independently of bodies).
+            for (session in sessions) {
+                val normalizedTitle = SearchTextUtils.normalize(session.title)
+                if (tokens.any { normalizedTitle.contains(it) }) {
+                    val snippetSource = chatMessageDao.getLatestMessageContent(session.id) ?: ""
+                    val snippet = SearchTextUtils.snippetWithHighlights(snippetSource, tokens)
+                    results.add(
+                        ConversationSearchResult(
+                            id = "title_${session.id}",
+                            sessionId = session.id,
+                            sessionTitle = session.title,
+                            titleHighlights = SearchTextUtils.findMatchRanges(session.title, tokens),
+                            matchedMessageId = null,
+                            matchedRole = null,
+                            snippet = snippet.text,
+                            snippetHighlights = snippet.highlights,
+                            timestamp = session.updatedAt,
+                            isTitleMatch = true
+                        )
+                    )
+                }
+            }
+
+            results.sortedByDescending { it.timestamp }.take(MAX_SEARCH_RESULTS)
+        }
 
     /**
      * Streaming conversation turn (Phase 2.3, replaces the old non-streaming
@@ -817,6 +955,12 @@ open class ChatRepository(
     companion object {
         /** How often the in-flight partial assistant text is persisted to Room (Phase 2.2). */
         const val PARTIAL_PERSIST_INTERVAL_MS = 500L
+
+        /** Phase 4.4: iOS parity — trash retention before auto-purge. */
+        const val PURGE_AFTER_MS = 30L * 24 * 60 * 60 * 1000
+
+        /** Phase 4.2: cap merged search results (titles + message hits). */
+        const val MAX_SEARCH_RESULTS = 50
     }
 
 

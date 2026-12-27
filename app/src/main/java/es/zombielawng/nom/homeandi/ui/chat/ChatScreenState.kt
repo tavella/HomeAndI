@@ -4,6 +4,7 @@ import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
 import es.zombielawng.nom.homeandi.data.remote.ModelData
+import es.zombielawng.nom.homeandi.data.search.ConversationSearchResult
 
 data class ChatScreenState(
     val activeSession: ChatSessionEntity? = null,
@@ -26,5 +27,13 @@ data class ChatScreenState(
     /** Accumulated live content of the streaming response. */
     val streamingContent: String = "",
     /** Accumulated live reasoning (reasoning_content) of the streaming response. */
-    val streamingReasoning: String = ""
+    val streamingReasoning: String = "",
+    /** Phase 4.2: raw search text entered in the drawer's search field. */
+    val searchQuery: String = "",
+    /** Phase 4.2: merged title + body search results (timestamp DESC). */
+    val searchResults: List<ConversationSearchResult> = emptyList(),
+    /** Phase 4.2: true while a debounced search is in flight. */
+    val isSearching: Boolean = false,
+    /** Phase 4.3: message the user jumped to from a search result (flash highlight). */
+    val jumpToMessageId: String? = null
 )

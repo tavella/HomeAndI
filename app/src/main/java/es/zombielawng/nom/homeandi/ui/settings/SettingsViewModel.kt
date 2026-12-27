@@ -28,12 +28,15 @@ data class SettingsUiState(
     val modelActionMessage: String? = null,
     val isScreenshotsEnabled: Boolean = true,
     val themeMode: String = "system",
-    val isWebSearchEnabled: Boolean = false
+    val isWebSearchEnabled: Boolean = false,
+    /** Phase 4.5: export/import progress + result feedback. */
+    val dataActionMessage: String? = null
 )
 
 class SettingsViewModel(
     private val preferencesManager: ServerPreferencesManager,
-    private val repository: ChatRepository
+    private val repository: ChatRepository,
+    private val appContext: android.content.Context? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(SettingsUiState())
@@ -219,6 +222,53 @@ class SettingsViewModel(
         preferencesManager.updateScreenshotsEnabled(enabled)
     }
 
+    // ---------- Phase 4.5: export / import conversations (plan D1 bridge) ----------
+
+    /** Writes the full export JSON to a SAF document [uri] (create-document result). */
+    fun exportConversations(uri: android.net.Uri, fileName: String) {
+        val context = appContext ?: return
+        _uiState.update { it.copy(dataActionMessage = "Exporting conversations...") }
+        viewModelScope.launch {
+            try {
+                val json = repository.exportImportManager.exportToJson()
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                } ?: throw java.io.IOException("Could not open the selected file for writing")
+                _uiState.update { it.copy(dataActionMessage = "Exported to $fileName") }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(dataActionMessage = "Export failed: ${e.message}") }
+            }
+        }
+    }
+
+    /** Reads an export JSON from a SAF document [uri] (open-document result). */
+    fun importConversations(uri: android.net.Uri) {
+        val context = appContext ?: return
+        _uiState.update { it.copy(dataActionMessage = "Importing conversations...") }
+        viewModelScope.launch {
+            try {
+                val json = context.contentResolver
+                    .openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                    ?: throw java.io.IOException("Could not open the selected file")
+                val report = repository.exportImportManager.importFromJson(json)
+                _uiState.update {
+                    it.copy(
+                        dataActionMessage = "Imported ${report.importedSessions} conversation(s), " +
+                                "${report.importedMessages} messages " +
+                                "(skipped ${report.skippedDuplicates} duplicate(s), " +
+                                "remapped ${report.remappedSessions} on id collision)"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(dataActionMessage = "Import failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun clearDataActionMessage() {
+        _uiState.update { it.copy(dataActionMessage = null) }
+    }
+
     fun deleteModel(modelId: String) {
         val model = _uiState.value.availableModels.find { it.id == modelId }
         val displayName = model?.displayName ?: modelId
@@ -245,11 +295,12 @@ class SettingsViewModel(
 
     class Factory(
         private val preferencesManager: ServerPreferencesManager,
-        private val repository: ChatRepository
+        private val repository: ChatRepository,
+        private val appContext: android.content.Context
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return SettingsViewModel(preferencesManager, repository) as T
+            return SettingsViewModel(preferencesManager, repository, appContext) as T
         }
     }
 }

@@ -18,6 +18,8 @@ import es.zombielawng.nom.homeandi.ui.chat.ChatViewModel
 import es.zombielawng.nom.homeandi.ui.settings.SettingsScreen
 import es.zombielawng.nom.homeandi.ui.settings.SettingsViewModel
 import es.zombielawng.nom.homeandi.ui.theme.HomeAndITheme
+import es.zombielawng.nom.homeandi.ui.trash.DeletedChatsScreen
+import es.zombielawng.nom.homeandi.ui.trash.TrashViewModel
 
 class MainActivity : ComponentActivity() {
 
@@ -28,7 +30,12 @@ class MainActivity : ComponentActivity() {
 
     private val settingsViewModel: SettingsViewModel by viewModels {
         val app = application as HomeAndIApplication
-        SettingsViewModel.Factory(app.preferencesManager, app.repository)
+        SettingsViewModel.Factory(app.preferencesManager, app.repository, app)
+    }
+
+    private val trashViewModel: TrashViewModel by viewModels {
+        val app = application as HomeAndIApplication
+        TrashViewModel.Factory(app)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -65,7 +72,14 @@ class MainActivity : ComponentActivity() {
                         Screen.Settings -> {
                             SettingsScreen(
                                 viewModel = settingsViewModel,
-                                onBack = { currentScreen = Screen.Chat }
+                                onBack = { currentScreen = Screen.Chat },
+                                onOpenDeletedChats = { currentScreen = Screen.DeletedChats }
+                            )
+                        }
+                        Screen.DeletedChats -> {
+                            DeletedChatsScreen(
+                                viewModel = trashViewModel,
+                                onBack = { currentScreen = Screen.Settings }
                             )
                         }
                     }
@@ -77,5 +91,6 @@ class MainActivity : ComponentActivity() {
 
 private enum class Screen {
     Chat,
-    Settings
+    Settings,
+    DeletedChats
 }

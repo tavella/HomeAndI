@@ -65,6 +65,14 @@ android {
             isReturnDefaultValues = true
         }
     }
+
+    // Phase 4: Room migration tests read the exported schema JSONs
+    // (app/schemas/.../*.json) as androidTest assets via MigrationTestHelper.
+    sourceSets {
+        getByName("androidTest") {
+            assets.srcDirs("$projectDir/schemas")
+        }
+    }
 }
 
 dependencies {
@@ -116,6 +124,8 @@ dependencies {
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.ui.test.junit4)
+    // Phase 4: MigrationTestHelper for v4→v5 (trash columns + FTS backfill).
+    androidTestImplementation(libs.androidx.room.testing)
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
 }

@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 
 @Database(
     entities = [ChatSessionEntity::class, ChatMessageEntity::class],
-    version = 4,
+    version = 5,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -18,6 +18,33 @@ abstract class AppDatabase : RoomDatabase() {
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null
+
+        /**
+         * Phase 4.1 note — why there is NO FTS table:
+         *
+         * The parity plan suggested `@Fts4` for conversation search, and the
+         * first implementation attempt used a standalone FTS5 mirror with
+         * `unicode61 remove_diacritics 2`. Both were abandoned after
+         * verification:
+         *
+         *  - The framework SQLite on supported devices (verified on the
+         *    target Pixel, SQLiteLog: "no such module: fts5") does not
+         *    bundle FTS5 — only FTS4;
+         *  - FTS4 has no `remove_diacritics` tokenizer option, so
+         *    diacritic-insensitive matching would need a Kotlin-maintained
+         *    folded mirror column;
+         *  - Most decisively, the iOS reference implementation
+         *    (`ConversationSearchService.swift`) does not use FTS either: it
+         *    scans message contents in memory with
+         *    `range(of: token, [.caseInsensitive, .diacriticInsensitive])` —
+         *    substring semantics that no FTS tokenizer (token-based matching)
+         *    can reproduce anyway.
+         *
+         * Search therefore runs as a Kotlin-side normalized scan
+         * ([es.zombielawng.nom.homeandi.util.SearchTextUtils] + repository),
+         * which is a 1:1 behavioral port of iOS and comfortably fast at
+         * personal-chat scale.
+         */
 
         val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
@@ -39,6 +66,18 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Phase 4.4: soft-delete trash columns (iOS Conversation.isTrashed /
+         * trashedAt parity). Search needs no schema change — see the
+         * companion note above.
+         */
+        val MIGRATION_4_5 = object : androidx.room.migration.Migration(4, 5) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_sessions ADD COLUMN isTrashed INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE chat_sessions ADD COLUMN trashedAt INTEGER")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -46,9 +85,9 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "lm_studio_database"
                 )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
-                .fallbackToDestructiveMigration()
-                .build()
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .fallbackToDestructiveMigration()
+                    .build()
                 INSTANCE = instance
                 instance
             }

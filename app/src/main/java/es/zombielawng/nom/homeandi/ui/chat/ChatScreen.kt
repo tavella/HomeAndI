@@ -82,7 +82,21 @@ fun ChatScreen(
     // Scroll direction tracking
     var previousIndex by remember { mutableStateOf(listState.firstVisibleItemIndex) }
     var previousScrollOffset by remember { mutableStateOf(listState.firstVisibleItemScrollOffset) }
-    
+
+    // Phase 4.3: jump-to-message from a search result — scroll to the matched
+    // bubble, flash it for 2 s, then clear the target.
+    val jumpTargetId = state.jumpToMessageId
+    LaunchedEffect(jumpTargetId) {
+        if (jumpTargetId != null) {
+            val index = state.messages.indexOfFirst { it.id == jumpTargetId }
+            if (index >= 0) {
+                listState.animateScrollToItem(index)
+            }
+            kotlinx.coroutines.delay(2000)
+            viewModel.clearJumpToMessage()
+        }
+    }
+
     // Launchers for attachments
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia(),
@@ -278,8 +292,18 @@ fun ChatScreen(
                 sessions = state.sessions,
                 activeSessionId = state.activeSession?.id,
                 isScreenshotsEnabled = state.isScreenshotsEnabled,
+                searchQuery = state.searchQuery,
+                searchResults = state.searchResults,
+                isSearching = state.isSearching,
+                onSearchQueryChange = viewModel::updateSearchQuery,
                 onSelectSession = { id ->
                     viewModel.selectSession(id)
+                    scope.launch { drawerState.close() }
+                },
+                onSelectSearchResult = { result ->
+                    // Phase 4.3: open the session and jump to the matched message.
+                    viewModel.selectSession(result.sessionId)
+                    viewModel.jumpToMessage(result.matchedMessageId)
                     scope.launch { drawerState.close() }
                 },
                 onNewSession = {
@@ -479,6 +503,7 @@ fun ChatScreen(
                         items(state.messages, key = { it.id }) { message ->
                             ChatBubble(
                                 message = message,
+                                highlight = message.id == state.jumpToMessageId,
                                 onAttachmentClick = { viewModel.openAttachment(it) },
                                 onRegenerate = { viewModel.regenerate(message.id) }
                             )
