@@ -4,16 +4,25 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+ksp {
+    arg("room.schemaLocation", "$projectDir/schemas")
+    arg("room.incremental", "true")
+}
+
 android {
     namespace = "es.zombielawng.nom.homeandi"
-    compileSdk = 35
+    compileSdk = 37
+    compileSdkMinor = 1
 
     defaultConfig {
         applicationId = "es.zombielawng.nom.homeandi"
         minSdk = 24
-        targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        targetSdk = 37
+        versionCode = 2
+        versionName = "1.1"
+        // Play data-safety declaration: Local-first architecture (Room database, Keystore-backed secrets),
+        // LAN networking only (user-configured oMLX server endpoints), no third-party analytics or ads,
+        // no data collection or sharing with developer. All processing happens on-device or on user's LAN.
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -23,7 +32,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -36,12 +46,35 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "/META-INF/INDEX.LIST"
             excludes += "/META-INF/DEPENDENCIES"
+            // pdfbox-android bundles a signed BouncyCastle jar; its
+            // signature files conflict with the APK signature (Phase 3.3).
+            excludes += "/META-INF/*.SF"
+            excludes += "/META-INF/*.DSA"
+            excludes += "/META-INF/*.EC"
+            excludes += "/META-INF/NOTICE*"
+            excludes += "/META-INF/LICENSE*"
+        }
+    }
+    testOptions {
+        unitTests {
+            // SseChunkAccumulator logs via android.util.Log on malformed/oversized
+            // SSE lines; unit tests need the no-op stub instead of a crash.
+            isReturnDefaultValues = true
+        }
+    }
+
+    // Phase 4: Room migration tests read the exported schema JSONs
+    // (app/schemas/.../*.json) as androidTest assets via MigrationTestHelper.
+    sourceSets {
+        getByName("androidTest") {
+            assets.srcDirs("$projectDir/schemas")
         }
     }
 }
@@ -74,14 +107,20 @@ dependencies {
     implementation(libs.okhttp.logging.interceptor)
     implementation(libs.gson)
 
-    // DataStore Preferences
-    implementation(libs.androidx.datastore.preferences)
-
     // WorkManager
     implementation(libs.androidx.work.runtime.ktx)
 
     // Coil Image Loading
     implementation(libs.coil.compose)
+
+    // PDF text extraction for document attachments (Phase 3.3, plan D7)
+    implementation(libs.pdfbox.android)
+
+    // Markwon markdown rendering (Phase 9.1)
+    implementation(libs.markwon.core)
+    implementation(libs.markwon.ext.tables)
+    implementation(libs.markwon.ext.strikethrough)
+    implementation(libs.markwon.ext.tasklist)
 
 
     // Testing
@@ -95,6 +134,8 @@ dependencies {
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.ui.test.junit4)
+    // Phase 4: MigrationTestHelper for v4→v5 (trash columns + FTS backfill).
+    androidTestImplementation(libs.androidx.room.testing)
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
 }

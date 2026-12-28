@@ -1,6 +1,7 @@
 package es.zombielawng.nom.homeandi.data.remote
 
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
+import es.zombielawng.nom.homeandi.util.PrivateAddressDetector
 import okhttp3.Interceptor
 import okhttp3.Response
 
@@ -30,13 +31,17 @@ class DynamicUrlInterceptor(
 
         val apiKey = preferencesManager.getApiKeySync()
 
+        // Phase 1.4: only send the Bearer token over HTTPS or to private/
+        // local destinations, mirroring iOS ConnectionManager behavior.
+        val trustedDestination = targetScheme.equals("https", ignoreCase = true) ||
+            PrivateAddressDetector.isPrivateOrLocalAddress(targetHost)
+
         val newRequest = originalRequest.newBuilder()
             .url(newUrl)
             // Attach the configured API key (e.g. for OpenAI-compatible endpoints)
             .apply {
-                if (apiKey.isNotBlank()) {
+                if (apiKey.isNotBlank() && trustedDestination) {
                     header("Authorization", "Bearer $apiKey")
-                    header("x-goog-api-key", apiKey)
                 }
             }
             .build()

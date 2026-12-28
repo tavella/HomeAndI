@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Auto backup rules (Phase 1.2): back up user preferences but never the
+  Keystore-encrypted secret store. The Keystore key is device-bound, so
+  backed-up ciphertext would be unreadable anyway; excluding it keeps
+  secret material out of cloud backups entirely.
+-->
 <full-backup-content>
     <include domain="sharedpref" path="."/>
+    <exclude domain="sharedpref" path="home_and_i_secrets.xml"/>
 </full-backup-content>

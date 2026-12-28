@@ -11,8 +11,32 @@ data class ChatCompletionRequest(
     @SerializedName("temperature") val temperature: Double = 0.7,
     @SerializedName("max_tokens") val maxTokens: Int? = null,
     @SerializedName("stream") val stream: Boolean = false,
-    @SerializedName("tools") val tools: List<ChatToolDefinition>? = null,
-    @SerializedName("tool_choice") val toolChoice: String? = null
+    @SerializedName("stream_options") val streamOptions: StreamOptions? = null,
+    /**
+     * Phase 8.6: tools list — either typed [ChatToolDefinition] entries or a
+     * raw [com.google.gson.JsonArray] when MCP tools with arbitrary JSON
+     * schemas need to be merged. Gson serializes both correctly.
+     */
+    @SerializedName("tools") val tools: Any? = null,
+    @SerializedName("tool_choice") val toolChoice: String? = null,
+    // Phase 6.2: oMLX per-model inference settings (iOS
+    // `streamChatEvents` "Apply Model-specific Inference Settings"). Gson
+    // omits nulls, so unset fields never appear on the wire.
+    @SerializedName("top_p") val topP: Double? = null,
+    @SerializedName("top_k") val topK: Int? = null,
+    @SerializedName("min_p") val minP: Double? = null,
+    @SerializedName("repetition_penalty") val repetitionPenalty: Double? = null,
+    @SerializedName("presence_penalty") val presencePenalty: Double? = null,
+    /** Phase 8.8: server-side tool-result token cap (oMLX setting). */
+    @SerializedName("max_tool_result_tokens") val maxToolResultTokens: Int? = null
+)
+
+/**
+ * SSE streaming options (OpenAI `stream_options`). `include_usage` makes the
+ * server emit a final usage chunk when the stream completes.
+ */
+data class StreamOptions(
+    @SerializedName("include_usage") val includeUsage: Boolean = true
 )
 
 /**
@@ -76,10 +100,67 @@ data class Usage(
     @SerializedName("total_tokens") val totalTokens: Int
 )
 
+/**
+ * SSE streaming chunk (OpenAI Chat Completions with `stream: true`).
+ * Mirrors iOS `ChatCompletionChunk` in OpenAIModels.swift.
+ */
+data class ChatCompletionChunk(
+    @SerializedName("id") val id: String? = null,
+    @SerializedName("model") val model: String? = null,
+    @SerializedName("choices") val choices: List<StreamChoice>? = null,
+    @SerializedName("usage") val usage: Usage? = null
+)
+
+data class StreamChoice(
+    @SerializedName("index") val index: Int = 0,
+    @SerializedName("delta") val delta: MessageDelta? = null,
+    @SerializedName("finish_reason") val finishReason: String? = null
+)
+
+data class MessageDelta(
+    @SerializedName("role") val role: String? = null,
+    @SerializedName("content") val content: String? = null,
+    /** Reasoning trace for thinking models (oMLX/DeepSeek-style `reasoning_content`). */
+    @SerializedName("reasoning_content") val reasoningContent: String? = null,
+    @SerializedName("tool_calls") val toolCalls: List<ToolCallDelta>? = null
+)
+
+/** Incremental tool-call chunk; [index] groups argument fragments of one call. */
+data class ToolCallDelta(
+    @SerializedName("index") val index: Int? = null,
+    @SerializedName("id") val id: String? = null,
+    @SerializedName("type") val type: String? = null,
+    @SerializedName("function") val function: FunctionDelta? = null
+)
+
+data class FunctionDelta(
+    @SerializedName("name") val name: String? = null,
+    @SerializedName("arguments") val arguments: String? = null
+)
+
 data class ChatToolDefinition(
     @SerializedName("type") val type: String = "function",
     @SerializedName("function") val function: ChatFunctionDefinition
-)
+) {
+    companion object {
+        /**
+         * Phase 8.6: raw-JSON variant for MCP tools whose `inputSchema` is an
+         * arbitrary JSON Schema (not just flat type/description properties).
+         * [parametersJson] is serialized verbatim into the `parameters` field.
+         */
+        fun fromRawJson(name: String, description: String?, parametersJson: String): ChatToolDefinition =
+            ChatToolDefinition(
+                function = ChatFunctionDefinition(
+                    name = name,
+                    description = description ?: "",
+                    parameters = ChatFunctionParameters(
+                        properties = emptyMap(),
+                        required = emptyList()
+                    )
+                )
+            )
+    }
+}
 
 data class ChatFunctionDefinition(
     @SerializedName("name") val name: String,
@@ -91,7 +172,14 @@ data class ChatFunctionParameters(
     @SerializedName("type") val type: String = "object",
     @SerializedName("properties") val properties: Map<String, ChatFunctionProperty>,
     @SerializedName("required") val required: List<String>
-)
+) {
+    /**
+     * Phase 8.6: override the serialized `properties` with a raw JSON object
+     * (MCP `inputSchema` passthrough). Gson serializes this as-is.
+     */
+    @Transient
+    var rawPropertiesJson: com.google.gson.JsonObject? = null
+}
 
 data class ChatFunctionProperty(
     @SerializedName("type") val type: String,
@@ -107,22 +195,6 @@ data class ChatToolCall(
 data class ChatToolCallFunction(
     @SerializedName("name") val name: String,
     @SerializedName("arguments") val arguments: String
-)
-
-data class WebSearchRequest(
-    @SerializedName("query") val query: String
-)
-
-data class WebSearchResponse(
-    @SerializedName("ok") val ok: Boolean,
-    @SerializedName("provider") val provider: String?,
-    @SerializedName("results") val results: List<WebSearchResult>?
-)
-
-data class WebSearchResult(
-    @SerializedName("title") val title: String?,
-    @SerializedName("url") val url: String?,
-    @SerializedName("snippet") val snippet: String?
 )
 
 /**
@@ -185,15 +257,6 @@ data class ModelLoadRequest(
 
 data class ModelUnloadRequest(
     @SerializedName("instance_id") val instanceId: String
-)
-
-data class OmlxModelLoadRequest(
-    @SerializedName("model_path") val modelPath: String,
-    @SerializedName("gguf_variant") val ggufVariant: String? = null
-)
-
-data class OmlxModelUnloadRequest(
-    @SerializedName("model_path") val modelPath: String
 )
 
 

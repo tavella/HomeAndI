@@ -6,10 +6,12 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
 import es.zombielawng.nom.homeandi.data.local.ChatSessionEntity
 import es.zombielawng.nom.homeandi.data.preferences.ServerPreferencesManager
 import es.zombielawng.nom.homeandi.data.repository.ChatRepository
+import es.zombielawng.nom.homeandi.data.repository.PresetsRepository
 import es.zombielawng.nom.homeandi.ui.chat.ChatViewModel
 import es.zombielawng.nom.homeandi.util.NetworkResult
 import io.mockk.*
@@ -34,6 +36,7 @@ class ChatViewModelTest {
     private val application: Application = mockk(relaxed = true)
     private val repository: ChatRepository = mockk(relaxed = true)
     private val preferencesManager: ServerPreferencesManager = mockk(relaxed = true)
+    private val presetsRepository: PresetsRepository = mockk(relaxed = true)
     private val workManager: WorkManager = mockk(relaxed = true)
     private val sessionsFlow = MutableStateFlow<List<ChatSessionEntity>>(emptyList())
     private lateinit var viewModel: ChatViewModel
@@ -48,11 +51,13 @@ class ChatViewModelTest {
 
         val defaultSession = ChatSessionEntity("session-1", "Default Session", "meta-llama-3-8b")
         sessionsFlow.value = listOf(defaultSession)
-        every { repository.getAllSessions() } returns sessionsFlow
+        every { repository.getActiveSessions() } returns sessionsFlow
         every { repository.getMessagesForSession(any()) } returns flowOf(emptyList())
         every { preferencesManager.getLastSessionIdSync() } returns "session-1"
+        // Phase 5.4: the persona switcher collects the preset library eagerly.
+        every { presetsRepository.observePromptPresets() } returns flowOf(emptyList())
 
-        viewModel = ChatViewModel(application, repository, preferencesManager, workManager)
+        viewModel = ChatViewModel(application, repository, preferencesManager, presetsRepository, workManager)
         testDispatcher.scheduler.advanceUntilIdle()
     }
 
@@ -111,17 +116,69 @@ class ChatViewModelTest {
 
     @Test
     fun `addAttachment and removeAttachment update pendingAttachments list`() {
-        viewModel.addAttachment("/path/to/image.png")
-        assertEquals(listOf("/path/to/image.png"), viewModel.uiState.value.pendingAttachments)
+        val record = AttachmentRecord(
+            path = "/path/to/image.png",
+            type = AttachmentRecord.TYPE_IMAGE,
+            fileName = "image.png"
+        )
+        viewModel.addAttachment(record)
+        assertEquals(listOf(record), viewModel.uiState.value.pendingAttachments)
 
-        viewModel.removeAttachment("/path/to/image.png")
+        viewModel.removeAttachment(record)
         assertTrue(viewModel.uiState.value.pendingAttachments.isEmpty())
     }
 
     @Test
+    fun `image attachments are capped at MAX_IMAGE_ATTACHMENTS with an error message`() {
+        repeat(ChatViewModel.MAX_IMAGE_ATTACHMENTS) { index ->
+            viewModel.addAttachment(
+                AttachmentRecord(
+                    path = "/path/photo_$index.jpg",
+                    type = AttachmentRecord.TYPE_IMAGE,
+                    fileName = "photo_$index.jpg"
+                )
+            )
+        }
+        assertEquals(ChatViewModel.MAX_IMAGE_ATTACHMENTS, viewModel.uiState.value.pendingAttachments.size)
+        assertNull(viewModel.uiState.value.errorMessage)
+
+        // The 6th photo is rejected with a user-facing error (Phase 3.2, iOS parity).
+        viewModel.addAttachment(
+            AttachmentRecord(
+                path = "/path/photo_overflow.jpg",
+                type = AttachmentRecord.TYPE_IMAGE,
+                fileName = "photo_overflow.jpg"
+            )
+        )
+        assertEquals(ChatViewModel.MAX_IMAGE_ATTACHMENTS, viewModel.uiState.value.pendingAttachments.size)
+        assertNotNull(viewModel.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun `addPastedTextAttachment cleans CSV and stores it as a document record`() {
+        val pasted = "\"\",\"\",\"\"\n\"time\",\"temp\"\n2024-01-01T00:00,21.5\n" +
+            "2024-01-01T00:05,21.6\n2024-01-01T00:10,21.7"
+        viewModel.addPastedTextAttachment(pasted)
+
+        val pending = viewModel.uiState.value.pendingAttachments
+        assertEquals(1, pending.size)
+        val record = pending.first()
+        assertEquals(AttachmentRecord.TYPE_DOCUMENT, record.type)
+        assertEquals("", record.path) // pasted text has no file on disk
+        assertFalse(record.extractedText.isNullOrBlank())
+        // Empty delimiter rows are stripped by cleanCSV.
+        assertFalse(record.extractedText!!.contains("\"\",\"\",\"\""))
+    }
+
+    @Test
     fun `openAttachment and closeAttachment update viewingAttachment state`() {
-        viewModel.openAttachment("/path/to/view.jpg")
-        assertEquals("/path/to/view.jpg", viewModel.uiState.value.viewingAttachment)
+        val record = AttachmentRecord(
+            path = "/path/to/view.jpg",
+            type = AttachmentRecord.TYPE_IMAGE,
+            fileName = "view.jpg"
+        )
+        viewModel.openAttachment(record)
+        assertEquals(record, viewModel.uiState.value.viewingAttachment)
 
         viewModel.closeAttachment()
         assertNull(viewModel.uiState.value.viewingAttachment)
@@ -134,7 +191,7 @@ class ChatViewModelTest {
         
         // Re-init VM to pick up the new flow (or mock it before init)
         // Since it's init-time observation, we'll recreate it for this specific test
-        val vm = ChatViewModel(application, repository, preferencesManager, workManager)
+        val vm = ChatViewModel(application, repository, preferencesManager, presetsRepository, workManager)
         testDispatcher.scheduler.advanceUntilIdle()
 
         // Simulate Running state for session-2
@@ -167,6 +224,32 @@ class ChatViewModelTest {
                     it.tags.contains("${ChatViewModel.TAG_PREFIX_SESSION}session-1")
                 }
             ) 
+        }
+    }
+
+    @Test
+    fun `setSessionPersona persists the persona id on the session`() = runTest {
+        viewModel.setSessionPersona("session-1", "persona-2")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        coVerify {
+            repository.updateSession(
+                match { it.id == "session-1" && it.systemPromptPresetId == "persona-2" }
+            )
+        }
+        assertEquals(
+            "persona-2",
+            viewModel.uiState.value.sessions.first { it.id == "session-1" }.systemPromptPresetId
+        )
+    }
+
+    @Test
+    fun `setSessionPersona with null clears back to the legacy prompt path`() = runTest {
+        viewModel.setSessionPersona("session-1", null)
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        coVerify {
+            repository.updateSession(match { it.id == "session-1" && it.systemPromptPresetId == null })
         }
     }
 }

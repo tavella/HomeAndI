@@ -1,9 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+ data extraction rules (Phase 1.2): same policy as
+  backup_rules.xml — user preferences may move between devices/cloud,
+  but the Keystore-encrypted secret store must never leave the device.
+-->
 <data-extraction-rules>
     <cloud-backup>
         <include domain="sharedpref" path="."/>
+        <exclude domain="sharedpref" path="home_and_i_secrets.xml"/>
     </cloud-backup>
     <device-transfer>
         <include domain="sharedpref" path="."/>
+        <exclude domain="sharedpref" path="home_and_i_secrets.xml"/>
     </device-transfer>
 </data-extraction-rules>

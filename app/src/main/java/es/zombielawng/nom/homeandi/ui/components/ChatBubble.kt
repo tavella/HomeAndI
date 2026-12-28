@@ -1,6 +1,7 @@
 package es.zombielawng.nom.homeandi.ui.components
 
 import androidx.compose.foundation.BorderStroke
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -8,12 +9,17 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Android
 import androidx.compose.material.icons.rounded.Error
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.material3.*
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -24,6 +30,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import android.widget.Toast
 import kotlinx.coroutines.launch
 import es.zombielawng.nom.homeandi.util.FileDownloadHelper
+import es.zombielawng.nom.homeandi.util.stripThinkingTags
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,9 +45,10 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import es.zombielawng.nom.homeandi.data.AttachmentCodec
+import es.zombielawng.nom.homeandi.data.AttachmentRecord
 import es.zombielawng.nom.homeandi.data.local.ChatMessageEntity
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
+import androidx.compose.material.icons.rounded.Description
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -49,7 +57,15 @@ import java.util.Locale
 @Composable
 fun ChatBubble(
     message: ChatMessageEntity,
-    onAttachmentClick: (String) -> Unit = {},
+    onAttachmentClick: (AttachmentRecord) -> Unit = {},
+    /** Phase 2.8: re-run the turn this assistant message answered. */
+    onRegenerate: () -> Unit = {},
+    /** Live reasoning text (from `reasoning_content` deltas); ephemeral, not persisted. */
+    reasoning: String = "",
+    /** True while this bubble is being streamed — thinking section starts expanded. */
+    isStreaming: Boolean = false,
+    /** Phase 4.3: jump-to-message flash — tints the bubble yellow while true. */
+    highlight: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val isUser = message.role.lowercase() == "user"
@@ -61,10 +77,18 @@ fun ChatBubble(
         RoundedCornerShape(topStart = 4.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 16.dp)
     }
 
-    val bubbleBg = if (isUser) {
+    val baseBubbleBg = if (isUser) {
         MaterialTheme.colorScheme.primaryContainer
     } else {
         MaterialTheme.colorScheme.surfaceVariant
+    }
+
+    // Phase 4.3: yellow tint while the jump highlight is active; ChatScreen
+    // clears the target after 2 s, so the tint appears and fades with it.
+    val bubbleBg = if (highlight) {
+        androidx.compose.ui.graphics.lerp(baseBubbleBg, Color(0xFFFFEB3B), 0.40f)
+    } else {
+        baseBubbleBg
     }
 
     val contentColor = if (isUser) {
@@ -74,7 +98,7 @@ fun ChatBubble(
     }
 
     val formattedTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
-    val attachments = parseAttachments(message.attachmentPathsJson)
+    val attachments = AttachmentCodec.decode(message.attachmentPathsJson)
 
     var showMenu by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -127,27 +151,104 @@ fun ChatBubble(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier.padding(bottom = 8.dp)
                             ) {
-                                items(attachments) { path ->
-                                    AsyncImage(
-                                        model = path,
-                                        contentDescription = "Attachment Thumbnail",
-                                        modifier = Modifier
-                                            .size(100.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable { onAttachmentClick(path) },
-                                        contentScale = ContentScale.Crop
-                                    )
+                                items(attachments) { record ->
+                                    if (record.isImage) {
+                                        AsyncImage(
+                                            model = record.path,
+                                            contentDescription = "Attachment Thumbnail",
+                                            modifier = Modifier
+                                                .size(100.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onAttachmentClick(record) },
+                                            contentScale = ContentScale.Crop
+                                        )
+                                    } else {
+                                        // Document attachment chip (Phase 3.3)
+                                        Surface(
+                                            modifier = Modifier
+                                                .height(48.dp)
+                                                .widthIn(max = 180.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onAttachmentClick(record) },
+                                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.padding(horizontal = 10.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Description,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(
+                                                    text = record.fileName,
+                                                    fontSize = 12.sp,
+                                                    maxLines = 2,
+                                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
 
+                        // Reasoning section (phase 2.6): collapsible, fed by live
+                        // reasoning_content deltas; expanded by default while streaming.
+                        if (!isUser && reasoning.isNotBlank()) {
+                            ThinkingSection(
+                                text = reasoning,
+                                isStreaming = isStreaming,
+                                modifier = Modifier.padding(bottom = 6.dp)
+                            )
+                        }
+
                         // Rich Text & Markdown Rendering
-                        MarkdownMessage(
-                            text = message.content,
-                            contentColor = contentColor
-                        )
+                        // (<think>/<thought> blocks are stripped — iOS parity)
+                        val displayContent = if (isUser) message.content else stripThinkingTags(message.content)
+                        if (displayContent.isNotBlank()) {
+                            // Phase 9.2: User message collapse for long messages (iOS parity)
+                            if (isUser) {
+                                UserMessageContent(
+                                    content = displayContent,
+                                    contentColor = contentColor,
+                                    isStreaming = isStreaming
+                                )
+                            } else {
+                                // Phase 9.1: Parse into blocks for code block cards vs text
+                                val blocks = remember(displayContent) { parseMarkdownBlocks(displayContent) }
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    for (block in blocks) {
+                                        when (block) {
+                                            is MarkdownBlock.CodeBlock -> {
+                                                CodeBlockCard(
+                                                    language = block.language,
+                                                    code = block.code
+                                                )
+                                            }
+                                            is MarkdownBlock.TextBlock -> {
+                                                MarkdownRenderer(
+                                                    markdown = block.text,
+                                                    textColor = contentColor,
+                                                    isStreaming = isStreaming
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
-
+                        // Phase 7.4: grounding badge — shown when the inference
+                        // server made a web call (iOS MessageBubbleView parity).
+                        if (!isUser) {
+                            GroundingBadge(groundingMetadataJson = message.groundingMetadataJson)
+                        }
 
                         Spacer(modifier = Modifier.height(4.dp))
 
@@ -164,6 +265,21 @@ fun ChatBubble(
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
+                            }
+
+                            // Token tracking (iOS tokenCount parity): server-reported
+                            // usage, shown only when the server sent it.
+                            if (!isUser && message.completionTokens != null) {
+                                Text(
+                                    text = if (message.promptTokens != null) {
+                                        "↑${message.promptTokens} ↓${message.completionTokens}"
+                                    } else {
+                                        "↓${message.completionTokens} tokens"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = contentColor.copy(alpha = 0.6f)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
                             }
 
                             Text(
@@ -187,11 +303,35 @@ fun ChatBubble(
                             showMenu = false
                         }
                     )
+                    // Phase 9.2: Share message via Android Sharesheet
+                    DropdownMenuItem(
+                        text = { Text("Share") },
+                        onClick = {
+                            showMenu = false
+                            val sendIntent = android.content.Intent().apply {
+                                action = android.content.Intent.ACTION_SEND
+                                putExtra(android.content.Intent.EXTRA_TEXT, message.content)
+                                type = "text/plain"
+                            }
+                            val shareIntent = android.content.Intent.createChooser(sendIntent, "Share message")
+                            context.startActivity(shareIntent)
+                        }
+                    )
+                    if (!isUser) {
+                        DropdownMenuItem(
+                            text = { Text("Regenerate Response") },
+                            onClick = {
+                                showMenu = false
+                                onRegenerate()
+                            }
+                        )
+                    }
                     if (attachments.isNotEmpty()) {
+                        val fileRecords = attachments.filter { it.path.isNotBlank() }
                         DropdownMenuItem(
                             text = { Text("Copy Attachment URI(s)") },
                             onClick = {
-                                val pathsText = attachments.joinToString("\n")
+                                val pathsText = fileRecords.joinToString("\n") { it.path }
                                 clipboardManager.setText(AnnotatedString(pathsText))
                                 Toast.makeText(context, "Attachment links copied", Toast.LENGTH_SHORT).show()
                                 showMenu = false
@@ -202,8 +342,8 @@ fun ChatBubble(
                             onClick = {
                                 scope.launch {
                                     var allSaved = true
-                                    for (path in attachments) {
-                                        val success = FileDownloadHelper.saveAttachmentToDownloads(context, path)
+                                    for (record in fileRecords) {
+                                        val success = FileDownloadHelper.saveAttachmentToDownloads(context, record.path)
                                         if (!success) allSaved = false
                                     }
                                     if (allSaved) {
@@ -215,8 +355,8 @@ fun ChatBubble(
                                 showMenu = false
                             }
                         )
-                        val hasMedia = attachments.any { path ->
-                            val mime = FileDownloadHelper.getMimeType(path)
+                        val hasMedia = fileRecords.any { record ->
+                            val mime = FileDownloadHelper.getMimeType(record.path)
                             mime?.startsWith("image") == true || mime?.startsWith("video") == true
                         }
                         if (hasMedia) {
@@ -225,10 +365,10 @@ fun ChatBubble(
                                 onClick = {
                                     scope.launch {
                                         var allSaved = true
-                                        for (path in attachments) {
-                                            val mime = FileDownloadHelper.getMimeType(path)
+                                        for (record in fileRecords) {
+                                            val mime = FileDownloadHelper.getMimeType(record.path)
                                             if (mime?.startsWith("image") == true || mime?.startsWith("video") == true) {
-                                                val success = FileDownloadHelper.saveAttachmentToGallery(context, path)
+                                                val success = FileDownloadHelper.saveAttachmentToGallery(context, record.path)
                                                 if (!success) allSaved = false
                                             }
                                         }
@@ -409,11 +549,166 @@ private fun parseInlineMarkdown(text: String): AnnotatedString = buildAnnotatedS
     }
 }
 
-private fun parseAttachments(json: String): List<String> {
-    return try {
-        val type = object : TypeToken<List<String>>() {}.type
-        Gson().fromJson(json, type) ?: emptyList()
+/**
+ * Phase 9.2: User message content with collapse for long messages (iOS MarkdownContentView parity).
+ *
+ * Shows preview when message is long (>1500 chars or >25 lines), with "Show Full Content" button.
+ */
+@Composable
+private fun UserMessageContent(
+    content: String,
+    contentColor: Color,
+    isStreaming: Boolean
+) {
+    var isExpanded by remember { mutableStateOf(false) }
+    val trimmed = content.trim()
+    val lines = trimmed.split("\n")
+    val isLong = trimmed.length > 1500 || lines.size > 25
+
+    if (isLong && !isExpanded) {
+        // Collapsed view: show preview
+        val previewText = if (lines.size > 15) {
+            lines.take(15).joinToString("\n") + "\n..."
+        } else {
+            trimmed.take(800) + "..."
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = previewText,
+                style = MaterialTheme.typography.bodyLarge,
+                color = contentColor
+            )
+
+            // Show Full Content button
+            Surface(
+                onClick = { isExpanded = true },
+                shape = RoundedCornerShape(50),
+                color = contentColor.copy(alpha = 0.2f)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = "Show Full Content (${lines.size} lines)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = contentColor.copy(alpha = 0.9f)
+                    )
+                    Icon(
+                        imageVector = Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        tint = contentColor.copy(alpha = 0.9f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+        }
+    } else {
+        // Expanded or short message: show full content
+        Text(
+            text = trimmed,
+            style = MaterialTheme.typography.bodyLarge,
+            color = contentColor
+        )
+    }
+}
+
+/**
+ * Phase 7.4: grounding badge chip (iOS `MessageBubbleView` parity). Rendered
+ * under assistant bubbles whose message carries `groundingMetadataJson`
+ * (`{title, urls, isWeather}`): a blue capsule with a weather or globe icon
+ * plus the search title.
+ */
+@Composable
+fun GroundingBadge(
+    groundingMetadataJson: String?,
+    modifier: Modifier = Modifier
+) {
+    if (groundingMetadataJson.isNullOrBlank()) return
+
+    val title: String?
+    val isWeather: Boolean
+    try {
+        val json = org.json.JSONObject(groundingMetadataJson)
+        title = json.optString("title", "").takeIf { it.isNotEmpty() }
+        isWeather = json.optBoolean("isWeather", false)
+        if (title == null) return
     } catch (e: Exception) {
-        emptyList()
+        return
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .padding(top = 6.dp)
+            .clip(CircleShape)
+            .background(Color(0x1F2196F3)) // blue 12% (iOS Color.blue.opacity(0.12))
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Icon(
+            imageVector = if (isWeather) Icons.Rounded.WbSunny else Icons.Rounded.Language,
+            contentDescription = null,
+            tint = Color(0xFF2196F3),
+            modifier = Modifier.size(12.dp)
+        )
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = title,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color(0xFF2196F3),
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+        )
+    }
+}
+
+/**
+ * Collapsible "Thinking" section for assistant bubbles (Phase 2.6). Shows the
+ * model's live `reasoning_content`; starts expanded while the response is still
+ * streaming so thinking models visibly work, and can be collapsed any time.
+ */
+@Composable
+fun ThinkingSection(
+    text: String,
+    isStreaming: Boolean,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember(isStreaming) { mutableStateOf(isStreaming) }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clickable { expanded = !expanded }
+                .padding(vertical = 2.dp)
+        ) {
+            Text(
+                text = if (isStreaming) "Thinking…" else "Thought process",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+            )
+            Spacer(modifier = Modifier.width(4.dp))
+            Icon(
+                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                contentDescription = if (expanded) "Collapse thinking" else "Expand thinking",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                modifier = Modifier.size(16.dp)
+            )
+        }
+
+        if (expanded) {
+            Text(
+                text = text,
+                fontSize = 12.sp,
+                fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
     }
 }
