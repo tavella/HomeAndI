@@ -97,3 +97,7 @@ HomeAndI includes unit tests covering SSE parsing, repository streaming behavior
 ./gradlew assembleDebug assembleRelease
 ./gradlew connectedAndroidTest       # migration tests, requires a device
 ```
+
+## License
+
+This project is licensed under the MIT License.
