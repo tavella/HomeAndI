@@ -22,6 +22,7 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import es.zombielawng.nom.homeandi.ui.components.ChatBubble
+import es.zombielawng.nom.homeandi.ui.components.SessionInspectorSheet
 import es.zombielawng.nom.homeandi.ui.components.ToolCallStatusPill
 import es.zombielawng.nom.homeandi.ui.components.toToolCallPillState
 import es.zombielawng.nom.homeandi.ui.components.TypingIndicator
@@ -82,6 +83,8 @@ fun ChatScreen(
     var showSwitchModelDialog by remember { mutableStateOf(false) }
     // Phase 5.4: per-chat persona switcher (iOS SystemPromptSwitcherSheetView parity).
     var showPersonaDialog by remember { mutableStateOf(false) }
+    // Session inspector (iOS ChatInspectorView parity).
+    var showInspector by remember { mutableStateOf(false) }
     val promptPresets by viewModel.promptPresets.collectAsState()
 
     // Scroll direction tracking
@@ -474,6 +477,12 @@ fun ChatScreen(
                         }) {
                             Icon(imageVector = Icons.Rounded.Add, contentDescription = "New Session")
                         }
+                        IconButton(onClick = {
+                            viewModel.fetchLoadedModels()
+                            showInspector = true
+                        }) {
+                            Icon(imageVector = Icons.Rounded.Info, contentDescription = "Session Inspector")
+                        }
                         IconButton(onClick = onOpenSettings) {
                             Icon(imageVector = Icons.Rounded.Settings, contentDescription = "Settings")
                         }
@@ -528,6 +537,15 @@ fun ChatScreen(
                             .padding(horizontal = 4.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        // Starter prompts on a fresh chat (iOS ChatDetailView parity).
+                        if (state.messages.isEmpty()) {
+                            item(key = "starter_prompts") {
+                                StarterPrompts(
+                                    onPrompt = { prompt -> viewModel.sendMessage(prompt) }
+                                )
+                            }
+                        }
+
                         items(state.messages, key = { it.id }) { message ->
                             // Phase 8.7: render role=tool messages as pills (iOS parity).
                             if (message.role.lowercase() == "tool") {
@@ -1011,6 +1029,20 @@ fun ChatScreen(
             record = record,
             onDismiss = { viewModel.closeAttachment() }
         )
+    }
+
+    // Session inspector (iOS ChatInspectorView parity).
+    if (showInspector) {
+        state.activeSession?.let { session ->
+            SessionInspectorSheet(
+                session = session,
+                messages = state.messages,
+                loadedModels = state.loadedModels,
+                availableModels = state.availableModels,
+                onRename = { sessionId, newTitle -> viewModel.renameSession(sessionId, newTitle) },
+                onDismiss = { showInspector = false }
+            )
+        }
     }
 
     // New Session Model Selection Dialog

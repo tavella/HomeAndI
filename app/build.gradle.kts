@@ -11,12 +11,13 @@ ksp {
 
 android {
     namespace = "es.zombielawng.nom.homeandi"
-    compileSdk = 35
+    compileSdk = 37
+    compileSdkMinor = 1
 
     defaultConfig {
         applicationId = "es.zombielawng.nom.homeandi"
         minSdk = 24
-        targetSdk = 35
+        targetSdk = 37
         versionCode = 2
         versionName = "1.1"
         // Play data-safety declaration: Local-first architecture (Room database, Keystore-backed secrets),

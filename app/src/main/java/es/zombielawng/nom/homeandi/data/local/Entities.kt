@@ -46,7 +46,10 @@ data class ChatMessageEntity(
     val groundingMetadataJson: String? = null,
     val toolCallId: String? = null,
     val toolCallsJson: String? = null,
-    val name: String? = null
+    val name: String? = null,
+    /** Server-reported usage from `stream_options.include_usage` (iOS `tokenCount` parity). NULL when the server omits usage. */
+    val promptTokens: Int? = null,
+    val completionTokens: Int? = null
 )
 
 @Dao

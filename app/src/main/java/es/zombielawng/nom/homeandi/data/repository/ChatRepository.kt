@@ -406,7 +406,9 @@ open class ChatRepository(
                         content = outcome.content,
                         timestamp = System.currentTimeMillis(),
                         status = "SENT",
-                        toolCallsJson = gson.toJson(outcome.toolCalls)
+                        toolCallsJson = gson.toJson(outcome.toolCalls),
+                        promptTokens = outcome.usage?.promptTokens,
+                        completionTokens = outcome.usage?.completionTokens
                     )
                 )
 
@@ -521,7 +523,9 @@ open class ChatRepository(
                         content = outcome.content,
                         timestamp = System.currentTimeMillis(),
                         status = "SENT",
-                        groundingMetadataJson = searchGroundingJson
+                        groundingMetadataJson = searchGroundingJson,
+                        promptTokens = outcome.usage?.promptTokens,
+                        completionTokens = outcome.usage?.completionTokens
                     )
                 )
                 return
@@ -538,7 +542,9 @@ open class ChatRepository(
         val messageId: String,
         val content: String,
         val reasoning: String,
-        val toolCalls: List<ChatToolCall>
+        val toolCalls: List<ChatToolCall>,
+        /** Last `stream_options.include_usage` frame seen, if the server sent one. */
+        val usage: SseEvent.UsageEvent? = null
     )
 
     /**
@@ -563,6 +569,7 @@ open class ChatRepository(
         val reasoning = StringBuilder()
         val toolCalls = mutableListOf<SseEvent.ToolCallCompleted>()
         var emittedAnything = false
+        var usage: SseEvent.UsageEvent? = null
 
         suspend fun persistPartial(status: String) {
             val text = content.toString()
@@ -574,7 +581,9 @@ open class ChatRepository(
                     role = "assistant",
                     content = text,
                     timestamp = System.currentTimeMillis(),
-                    status = status
+                    status = status,
+                    promptTokens = usage?.promptTokens,
+                    completionTokens = usage?.completionTokens
                 )
             )
         }
@@ -585,6 +594,7 @@ open class ChatRepository(
             reasoning.setLength(0)
             toolCalls.clear()
             emittedAnything = false
+            usage = null
 
             val partialJob = launch {
                 while (isActive) {
@@ -610,7 +620,8 @@ open class ChatRepository(
                             toolCalls.add(event)
                             emittedAnything = true
                         }
-                        is SseEvent.UsageEvent, is SseEvent.Done -> Unit
+                        is SseEvent.UsageEvent -> usage = event
+                        is SseEvent.Done -> Unit
                     }
                 }
                 partialJob.cancel()
@@ -623,7 +634,8 @@ open class ChatRepository(
                             id = it.id,
                             function = ChatToolCallFunction(name = it.name, arguments = it.arguments)
                         )
-                    }
+                    },
+                    usage = usage
                 )
             } catch (e: CancellationException) {
                 partialJob.cancel()

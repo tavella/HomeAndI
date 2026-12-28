@@ -136,6 +136,32 @@ class AppDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrate7to8_addsTokenUsageColumns() {
+        helper.createDatabase(DATABASE_NAME + "_78", 7).use { db ->
+            db.execSQL(
+                "INSERT INTO chat_sessions (id, title, modelName, createdAt, updatedAt, screenshotPath, isTrashed, systemPromptPresetId) " +
+                        "VALUES ('s1', 'Token chat', 'test-model', 1000, 2000, NULL, 0, NULL)"
+            )
+            db.execSQL(
+                "INSERT INTO chat_messages (id, sessionId, role, content, attachmentPathsJson, timestamp, status) " +
+                        "VALUES ('m1', 's1', 'assistant', 'Hello!', '[]', 1500, 'SENT')"
+            )
+        }
+
+        val db = helper.runMigrationsAndValidate(
+            DATABASE_NAME + "_78", 8, true, AppDatabase.MIGRATION_7_8
+        )
+
+        // Pre-existing rows keep their data; new usage columns start NULL.
+        db.query("SELECT content, promptTokens, completionTokens FROM chat_messages WHERE id = 'm1'").use { cursor ->
+            assertEquals(true, cursor.moveToFirst())
+            assertEquals("Hello!", cursor.getString(0))
+            assertEquals(true, cursor.isNull(1))
+            assertEquals(true, cursor.isNull(2))
+        }
+    }
+
     private companion object {
         const val DATABASE_NAME = "migration-test-4-5"
     }

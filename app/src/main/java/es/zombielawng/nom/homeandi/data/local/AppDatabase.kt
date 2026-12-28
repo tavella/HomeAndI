@@ -13,7 +13,7 @@ import androidx.room.RoomDatabase
         PromptPresetEntity::class,
         McpServerEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = true
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -138,6 +138,17 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Token tracking: server-reported usage columns (iOS `tokenCount`
+         * parity). NULL for pre-migration rows and servers that omit usage.
+         */
+        val MIGRATION_7_8 = object : androidx.room.migration.Migration(7, 8) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN promptTokens INTEGER")
+                db.execSQL("ALTER TABLE chat_messages ADD COLUMN completionTokens INTEGER")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -147,9 +158,11 @@ abstract class AppDatabase : RoomDatabase() {
                 )
                     .addMigrations(
                         MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4,
-                        MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7
+                        MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8
                     )
-                    .fallbackToDestructiveMigration()
+                    // No destructive fallback: every version 1→8 has an explicit
+                    // migration, so a missing migration fails loudly instead of
+                    // silently wiping chats.
                     .build()
                 INSTANCE = instance
                 instance

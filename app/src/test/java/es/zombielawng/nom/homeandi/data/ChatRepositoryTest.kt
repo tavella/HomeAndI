@@ -166,6 +166,28 @@ class ChatRepositoryTest {
         coVerify { chatMessageDao.insertMessage(match { it.role == "user" && it.content == "How are you?" }) }
     }
 
+    @Test
+    fun `streamSendMessage persists server-reported token usage on the assistant message`() = runTest {
+        val sessionId = "session-usage"
+        stubSession(sessionId)
+        val newUserMsg = ChatMessageEntity(id = "msg-u1", sessionId = sessionId, role = "user", content = "Hi")
+        coEvery { chatMessageDao.getMessagesForSessionSync(sessionId) } returns listOf(newUserMsg)
+
+        server.enqueue(sseResponse(
+            sseBody(
+                contentChunk("Hello!"),
+                """{"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 34, "total_tokens": 46}}"""
+            )
+        ))
+
+        repository.streamSendMessage(sessionId = sessionId, userPrompt = "Hi", isWebSearchActive = false)
+            .collect { }
+
+        val assistantMsg = insertedMessages().first { it.role == "assistant" && it.status == "SENT" }
+        assertEquals(12, assistantMsg.promptTokens)
+        assertEquals(34, assistantMsg.completionTokens)
+    }
+
     // ---------- streamSendMessage: document attachments (Phase 3.3) ----------
 
     /** Extracts the text of a request `content` field (string or parts array). */

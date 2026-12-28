@@ -267,6 +267,21 @@ fun ChatBubble(
                                 Spacer(modifier = Modifier.width(4.dp))
                             }
 
+                            // Token tracking (iOS tokenCount parity): server-reported
+                            // usage, shown only when the server sent it.
+                            if (!isUser && message.completionTokens != null) {
+                                Text(
+                                    text = if (message.promptTokens != null) {
+                                        "↑${message.promptTokens} ↓${message.completionTokens}"
+                                    } else {
+                                        "↓${message.completionTokens} tokens"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = contentColor.copy(alpha = 0.6f)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                            }
+
                             Text(
                                 text = formattedTime,
                                 fontSize = 10.sp,
